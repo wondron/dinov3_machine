@@ -79,7 +79,8 @@ def main() -> None:
 
     def predict(images: list[np.ndarray]) -> list[dict]:
         x = np.stack([transform(img).numpy() for img in images])
-        outputs = dict(zip(meta["outputs"], session.run(None, {inp["name"]: x})))
+        # 按名字取输出，不依赖 ONNX 图中输出的排列顺序
+        outputs = dict(zip(meta["outputs"], session.run(meta["outputs"], {inp["name"]: x})))
         return post(outputs, device_model=args.device_model, with_scores=args.scores)
 
     results = list(predict_files(list_images(args.input), predict, args.batch_size))

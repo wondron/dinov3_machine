@@ -146,6 +146,27 @@ class SingleImageExportTests(unittest.TestCase):
         self.assertEqual(len(predictions), 3)
         self.assertEqual([Path(p["image"]).name for p in predictions], ["0.png", "1.png", "2.png"])
 
+    def test_onnx_inference_reads_outputs_by_name(self):
+        run, images = self.make_run()
+        argv = ["export", "--run", str(self.directory), "--check_input", str(images), "--device", "cpu"]
+        with patch.object(export_script, "load_run", return_value=run), patch("sys.argv", argv):
+            export_script.main()
+        bundle = self.directory / "onnx"
+
+        def infer(name):
+            out = self.directory / name
+            argv = ["infer", "--onnx_dir", str(bundle), "--input", str(images), "--out", str(out), "--provider", "cpu", "--scores"]
+            with patch("sys.argv", argv):
+                infer_script.main()
+            return json.loads(out.read_text(encoding="utf-8"))
+
+        expected = infer("in_order.json")
+        meta_path = bundle / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["outputs"] = list(reversed(meta["outputs"]))  # 与 ONNX 图中的输出顺序不同
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertEqual(infer("reordered.json"), expected)
+
     def test_failed_merge_check_preserves_existing_bundle(self):
         run, images = self.make_run()
         bundle = self.directory / "onnx"

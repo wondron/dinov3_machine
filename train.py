@@ -383,8 +383,9 @@ def main() -> None:
     pos_weights: dict[str, torch.Tensor | None] = {"container": None, "accessory": None}
     if loss_cfg["pos_weight"] == "auto":
         for key, classes in (("container", schema.container_classes), ("accessory", schema.accessory_classes)):
+            # 按类别掩码统计：标了“遮挡”时未列出的类别不参与 loss，也不计入正负样本数
             pos_weights[key] = compute_pos_weight(
-                getattr(train_ds, key), getattr(train_ds, f"{key}_known"), loss_cfg["pos_weight_max"]
+                getattr(train_ds, key), getattr(train_ds, f"{key}_mask"), loss_cfg["pos_weight_max"]
             )
             logger.info("%s pos_weight：%s", key, {n: round(float(w), 3) for n, w in zip(classes, pos_weights[key])})
     criterion = MultiTaskLoss.from_config(

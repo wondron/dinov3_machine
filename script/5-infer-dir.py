@@ -214,6 +214,11 @@ def evaluate_results(run, results):
             label = normalize_value(gt.get(key))
             if key == "rack_level":
                 label = top_rack_level(gt.get(key))
+            if key == "device_model":
+                if label is None:
+                    continue  # 标注“未指定”（型号待核实），没有可比的真值
+                if label in ("未知", "未知型号"):
+                    label = "未知型号"  # 推理对库外设备（含其他厂商）输出“未知型号”
             if key == "container_type" and label == ["无"]:
                 label = []
                 
