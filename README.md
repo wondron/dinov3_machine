@@ -23,7 +23,7 @@ python script/02-checkTrainData.py --config configs/default_oven.yaml
 python train.py --config configs/default_oven.yaml --device cuda
 ```
 
-也可用 `--src <原始数据目录> --dst <训练数据根目录>` 指定输入输出。新版标注台（`ATTR_LABEL_VUE`）的数据请改用该仓库的 `scripts/export_dinov3_dataset.py` 生成训练数据：它用标注台自身的校验读取标注，按目录区分型号为空的非一体机与外部设备，并跳过层位与型号不匹配的样本，输出格式与本生成器相同，用法见该仓库 README 的“导出 dinov3_machine 训练数据”。生成器按型号分层划分 train / val / test，把同图多份标注及文件内容相同的图片绑定到同一划分；同日重跑会另建目录，保留已有结果。本次已生成 `data/01-train_data/20261017`，训练 / 验证 / 测试分别为 7275 / 910 / 908 张，默认配置已指向该目录，硬错误默认报错。
+也可用 `--src <原始数据目录> --dst <训练数据根目录>` 指定输入输出。新版标注台（`ATTR_LABEL_VUE`）的数据请改用该仓库的 `scripts/export_dinov3_dataset.py` 生成训练数据：它用标注台自身的校验读取标注，标注台的设备型号“未知”“无”分别对应外部设备内腔与非一体机，型号“未指定”的图片默认不导出（旧数据可按目录补充），并跳过层位与型号不匹配的样本，输出格式与本生成器相同，用法见该仓库 README 的“导出 dinov3_machine 训练数据”。生成器按型号分层划分 train / val / test，把同图多份标注及文件内容相同的图片绑定到同一划分；同日重跑会另建目录，保留已有结果。本次已生成 `data/01-train_data/20261017`，训练 / 验证 / 测试分别为 7275 / 910 / 908 张，默认配置已指向该目录，硬错误默认报错。
 
 `02-checkTrainData.py` 使用真实训练解析器和 Dataset 入库校验，读取首个训练 batch，并检查跨划分的相同图片内容；报告默认写到 `output/preflight/data_check.json`。数据预检通过后再启动 GPU 训练。训练结束自动用最佳权重建库、标定阈值并评估测试集，输出在 `output/oven/<YYMMDD_HHMMSS>/`。同秒启动另建后缀目录；指定 `--output_dir` 时要求目录不存在或为空，续训用 `--resume <run>/ckpt_last.pt`。
 
