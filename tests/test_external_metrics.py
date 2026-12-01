@@ -131,6 +131,26 @@ class ExternalMetricsTests(unittest.TestCase):
         self.assertEqual(report["rack"]["n"], 1)
         self.assertEqual(report["cascade"]["n"], 1)
 
+    def test_multilabel_metrics_and_thresholds_skip_uncertain_cells(self):
+        labels = [label("公司A", i) for i in range(4)]
+        arrays = output_arrays(labels, [[1., 0.]] * 4)
+        arrays["accessory_known"][:] = True
+        arrays["accessory"] = np.array([[1.], [0.], [0.], [1.]])
+        arrays["accessory_prob"] = np.array([[0.9], [0.2], [0.95], [0.8]])
+        # 第 3 张标了“遮挡”且没列出这个附件：它的高分既不能算误报，也不能影响阈值
+        arrays["accessory_mask"] = np.array([[1.], [1.], [0.], [1.]])
+        calibration = self.calibrate(labels, arrays, self.gallery())
+        self.assertEqual(calibration["sources"]["accessory/附件"], "max_f1")
+        self.assertAlmostEqual(calibration["accessory_thresholds"]["附件"], 0.5)
+        flat, report = evaluate_outputs(
+            arrays, labels, container_classes=["容器"], accessory_classes=["附件"], safety_classes=[],
+            profile=self.profile, galleries={"proj": self.gallery()}, calibration=calibration,
+        )
+        per_class = report["accessory"]["all"]["per_class"]["附件"]
+        self.assertEqual((per_class["support"], per_class["negatives"]), (2, 1))
+        self.assertEqual(per_class["precision"], 1.0)
+        self.assertEqual(flat["accessory_map"], 1.0)
+
     def test_loo_split_does_not_treat_external_as_company_group(self):
         module = self.loo_module()
         train = [label("公司A"), label("未知", 1)]

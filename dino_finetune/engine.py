@@ -141,7 +141,8 @@ def collect_outputs(
             chunks[key].append(value.cpu())
         chunks["rack_logits"].append(out["rack"].float().cpu())
         for key in TARGET_KEYS:
-            chunks[key].append(batch[key].cpu())
+            if key in batch:  # 旧数据没有逐类别掩码时，指标按 *_known 展开
+                chunks[key].append(batch[key].cpu())
     arrays = {key: torch.cat(values).numpy() for key, values in chunks.items()}
     losses = {f"loss_{term}": loss_sums[term] / max(count, 1) for term, count in loss_counts.items()}
     if criterion is not None and loss_counts:

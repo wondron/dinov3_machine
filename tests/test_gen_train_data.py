@@ -124,19 +124,19 @@ class GenerateTrainDataTests(unittest.TestCase):
         for field in ("food_exist", "food_name", "container_type", "accessory_type"):
             self.assertNotIn(field, ann)
 
-    def test_occlusion_is_preserved_as_unlabeled_through_actual_parser(self):
+    def test_occlusion_survives_generation_as_partial_label(self):
         source = self.write_sample("occluded", {
             "device_model": "未知", "food_name": ["板栗", "遮挡"],
             "container_type": "遮挡", "accessory_type": ["烤盘", "遮挡"],
         })
         GENERATOR.copy_dataset(GENERATOR.collect_pairs(self.src), self.dst)
-        schema = LabelSchema(["纸质容器"], ["烤盘"], ["无"])
+        schema = LabelSchema(["纸质容器"], ["烤盘", "遮挡"], ["无"])
         label, issues = parse_annotation(self.dst / source.name, schema)
         self.assertIsNotNone(label)
         self.assertFalse(any(issue.level == "error" for issue in issues))
         self.assertIsNone(label.food_exist)
-        self.assertIsNone(label.container)
-        self.assertIsNone(label.accessory)
+        self.assertEqual((label.container, label.container_occluded), ([], True))
+        self.assertEqual((label.accessory, label.accessory_occluded), (["烤盘", "遮挡"], True))
 
     def test_no_rack_does_not_become_floor_and_explicit_zero_is_preserved(self):
         for value in (None, ["无"], "无", []):
@@ -149,14 +149,15 @@ class GenerateTrainDataTests(unittest.TestCase):
                 self.assertEqual(ann["rack_level"], 0)
                 self.assertIs(type(ann["rack_level"]), int)
 
-    def test_multiple_racks_preserve_sample_and_other_training_targets(self):
+    def test_multiple_racks_keep_the_top_layer_and_other_training_targets(self):
         original = {"device_model": "C9277A", "food_name": "包子",
                     "container_type": ["纸质容器"], "accessory_type": ["烤盘"],
                     "rack_level": ["底板层", "1"]}
         before = copy.deepcopy(original)
         normalized = GENERATOR.normalize_annotation({"annotations": original})
         ann = normalized["annotations"]
-        self.assertIsNone(ann["rack_level"])
+        self.assertEqual(ann["rack_level"], 1)  # 只识别最上层
+        self.assertEqual(GENERATOR.normalize_annotation({"device_model": "C9277A", "rack_level": ["4", "2"]})["rack_level"], 4)
         self.assertTrue(ann["food_exist"])
         self.assertEqual(ann["container_type"], ["纸质容器"])
         self.assertEqual(ann["accessory_type"], ["烤盘"])

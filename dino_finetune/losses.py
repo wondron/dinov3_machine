@@ -28,18 +28,22 @@ def masked_loss(
 def compute_pos_weight(targets: np.ndarray, known: np.ndarray, max_weight: float) -> torch.Tensor:
     """
     多标签 pos_weight = 负样本数 / 正样本数，限制在 [1/max_weight, max_weight]；
+    只统计有确定标签的格子：known 可以是逐样本 [N] 或逐类别 [N, C] 的掩码。
     训练集里全是正样本或没有正样本的类别无法平衡，取 1。
     """
-    targets = targets[known]
-    pos = targets.sum(axis=0)
-    neg = len(targets) - pos
+    targets = np.asarray(targets, dtype=np.float64)
+    mask = np.asarray(known, dtype=bool)
+    if mask.ndim == 1:
+        mask = np.repeat(mask[:, None], targets.shape[1], axis=1)
+    pos = (targets * mask).sum(axis=0)
+    neg = ((1.0 - targets) * mask).sum(axis=0)
     balanced = (pos > 0) & (neg > 0)
     weight = np.where(balanced, neg / np.maximum(pos, 1), 1.0)
     return torch.tensor(np.clip(weight, 1.0 / max_weight, max_weight), dtype=torch.float32)
 
 
 class MultiLabelLoss(nn.Module):
-    """多标签 BCE / focal loss，可带 pos_weight（容器、附件头）。"""
+    """多标签 BCE / focal loss，可带 pos_weight（容器、附件头）；给了 mask 时只在确定的格子上取平均。"""
 
     def __init__(self, pos_weight: torch.Tensor | None = None, kind: str = "bce", gamma: float = 2.0) -> None:
         super().__init__()
@@ -47,14 +51,31 @@ class MultiLabelLoss(nn.Module):
         self.gamma = float(gamma)
         self.register_buffer("pos_weight", pos_weight, persistent=False)
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         logits, targets = logits.float(), targets.float()
-        loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=self.pos_weight, reduction="none")
+        pos_weight = self.pos_weight
+        if mask is not None:
+            keep = mask > 0
+            if pos_weight is not None:
+                pos_weight = pos_weight.expand_as(logits)[keep]
+            logits, targets = logits[keep], targets[keep]
+            if logits.numel() == 0:
+                return torch.zeros((), device=logits.device)
+        loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight, reduction="none")
         if self.kind == "focal":
             p = torch.sigmoid(logits)
             p_t = p * targets + (1 - p) * (1 - targets)
             loss = loss * (1 - p_t).pow(self.gamma)
         return loss.mean()
+
+
+def class_mask(batch: Mapping[str, torch.Tensor], key: str) -> torch.Tensor:
+    """多标签逐类别的有效掩码 [B, C]；batch 里没有 *_mask 时由逐样本的 *_known 展开。"""
+    known = batch[f"{key}_known"].bool()[:, None]
+    mask = batch.get(f"{key}_mask")
+    if mask is None:
+        return known.expand_as(batch[key])
+    return (mask > 0) & known
 
 
 class SupConLoss(nn.Module):
@@ -133,7 +154,8 @@ class MultiTaskLoss(nn.Module):
     """
     设计文档第 5 节的加权多任务 loss：
       Is-Oven BCE（全部）、Proj SupCon / ArcFace（已知公司型号）、Food BCE（有标注的样本）、
-      Container / Accessory 多标签 BCE（有标注的样本）、层位 CE（已知公司型号且层位有效，掩码用真实型号的层数）。
+      Container / Accessory 多标签 BCE（有确定标签的格子：标了“遮挡”时未列出的类别不参与）、
+      层位 CE（已知公司型号且层位有效，掩码用真实型号的层数）。
     返回 (加权总 loss, 各项未加权 loss)。
     """
 
@@ -181,10 +203,16 @@ class MultiTaskLoss(nn.Module):
             return torch.zeros((), device=valid.device)
         return rack_loss(out["rack"][valid], batch["rack_level"][valid], batch["rack_count"][valid], self.rack_smoothing)
 
+    def _multilabel(self, fn: MultiLabelLoss, out: Mapping[str, torch.Tensor], batch: Mapping[str, torch.Tensor], key: str) -> torch.Tensor:
+        mask = class_mask(batch, key)
+        if not bool(mask.any()):
+            return torch.zeros((), device=out[key].device)
+        return fn(out[key], batch[key], mask)
+
     def effective_counts(self, batch: Mapping[str, torch.Tensor]) -> dict[str, int]:
         """各项平均 loss 的分母，用于跨 batch 汇总验证 / 测试 loss。
 
-        多标签头按有标注的行计数（每行类别数固定）；SupCon 只计有正负样本的
+        多标签头按有确定标签的格子计数（与 MultiLabelLoss 的平均方式一致）；SupCon 只计有正负样本的
         anchor，ArcFace 只计已知公司型号样本。整批没有该任务的有效样本时分母为 0。
         """
         is_oven = batch["is_oven"] > 0.5
@@ -198,8 +226,8 @@ class MultiTaskLoss(nn.Module):
             "is_oven": int(is_oven.numel()),
             "proj": proj_count,
             "food": int(batch["food_known"].sum()),
-            "container": int(batch["container_known"].sum()),
-            "accessory": int(batch["accessory_known"].sum()),
+            "container": int(class_mask(batch, "container").sum()),
+            "accessory": int(class_mask(batch, "accessory").sum()),
             "rack": int((device_known & batch["rack_known"]).sum()),
         }
 
@@ -216,8 +244,8 @@ class MultiTaskLoss(nn.Module):
             "is_oven": bce(out["is_oven"].float(), batch["is_oven"].float()),
             "proj": masked_loss(self.metric_loss, out["proj"], batch["group_id"], device_known),
             "food": masked_loss(lambda p, t: bce(p.float(), t.float()), out["food"], batch["food"], batch["food_known"]),
-            "container": masked_loss(self.container_loss, out["container"], batch["container"], batch["container_known"]),
-            "accessory": masked_loss(self.accessory_loss, out["accessory"], batch["accessory"], batch["accessory_known"]),
+            "container": self._multilabel(self.container_loss, out, batch, "container"),
+            "accessory": self._multilabel(self.accessory_loss, out, batch, "accessory"),
             "rack": self._rack(out, batch, has_level),
         }
         total = sum(self.weights[term] * value for term, value in terms.items())

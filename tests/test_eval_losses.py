@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import unittest
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
 
 from dino_finetune.config import LOSS_TERMS
 from dino_finetune.engine import collect_outputs
-from dino_finetune.losses import ArcFaceLoss, MultiLabelLoss, MultiTaskLoss, SupConLoss
+from dino_finetune.losses import ArcFaceLoss, MultiLabelLoss, MultiTaskLoss, SupConLoss, compute_pos_weight
 from dino_finetune.model.oven import build_valid_mask
 
 
@@ -119,6 +121,46 @@ class EvaluationLossTests(unittest.TestCase):
         self.assertAlmostEqual(
             losses["loss"], sum(loss_fn.weights[name] * losses[f"loss_{name}"] for name in LOSS_TERMS),
         )
+
+    def test_occluded_rows_only_supervise_listed_classes(self):
+        rows = rows_for([0, 0, 1, 1])
+        for row in rows:
+            for key in ("container", "accessory"):
+                row[f"{key}_known"] = torch.tensor(True)
+                row[f"{key}_mask"] = torch.ones(2)
+        rows[1]["accessory_mask"] = torch.tensor([1., 0.])  # 标了“遮挡”：第 2 类不确定
+        rows[2]["container_mask"] = torch.tensor([0., 0.])  # 只有“遮挡”标记：容器全部不确定
+        rows[2]["container_known"] = torch.tensor(False)
+        loss_fn, model = criterion(SupConLoss()), TableModel()
+        batch = next(iter(DataLoader(rows, batch_size=4)))
+        out = {key: value.detach().clone().requires_grad_() for key, value in model(
+            batch["image"], batch["rack_count"], batch["floor_usable"],
+        ).items()}
+        _, terms = loss_fn(out, batch)
+        counts = loss_fn.effective_counts(batch)
+        self.assertEqual((counts["accessory"], counts["container"]), (7, 6))
+        for key, fn in (("accessory", loss_fn.accessory_loss), ("container", loss_fn.container_loss)):
+            keep = batch[f"{key}_mask"] > 0
+            expected = F.binary_cross_entropy_with_logits(
+                out[key][keep], batch[key][keep], pos_weight=fn.pos_weight.expand_as(out[key])[keep],
+            )
+            self.assertAlmostEqual(terms[key].item(), expected.item(), places=6)
+        (terms["accessory"] + terms["container"]).backward()
+        self.assertEqual(float(out["accessory"].grad[1, 1]), 0.0)
+        self.assertNotEqual(float(out["accessory"].grad[1, 0]), 0.0)
+        self.assertEqual(float(out["container"].grad[2].abs().sum()), 0.0)
+        for batch_size in (1, 3):
+            with self.subTest(batch_size=batch_size):
+                losses = evaluate(model, rows, loss_fn, batch_size=batch_size)[1]
+                self.assertAlmostEqual(losses["loss_accessory"], terms["accessory"].item(), delta=1e-5)
+                self.assertAlmostEqual(losses["loss_container"], terms["container"].item(), delta=1e-5)
+
+    def test_pos_weight_counts_only_supervised_cells(self):
+        targets = np.array([[1, 0], [0, 0], [0, 1], [0, 0]], dtype=np.float32)
+        cells = np.array([[1, 1], [1, 0], [1, 1], [0, 0]], dtype=np.float32)
+        torch.testing.assert_close(compute_pos_weight(targets, cells, 10.0), torch.tensor([2.0, 1.0]))
+        rows = np.array([True, True, True, False])
+        torch.testing.assert_close(compute_pos_weight(targets, rows, 10.0), torch.tensor([2.0, 2.0]))
 
     def test_collecting_outputs_without_criterion_has_no_losses(self):
         arrays, losses = evaluate(TableModel(), rows_for([-1] * 8), None)

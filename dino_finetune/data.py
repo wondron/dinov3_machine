@@ -142,8 +142,10 @@ TARGET_KEYS = (
     "food_known",
     "container",
     "container_known",
+    "container_mask",
     "accessory",
     "accessory_known",
+    "accessory_mask",
     "rack_level",
     "rack_known",
 )
@@ -152,6 +154,8 @@ TARGET_KEYS = (
 class OvenDataset(Dataset):
     """
     把 OvenLabel 编码成各任务的训练目标。未标注任务填占位值，并由 *_known 掩码排除。
+    容器、附件另有逐类别掩码 *_mask：标了“遮挡”时只有列出的类别为 1，未列出的类别为 0、不参与训练；
+    *_known 表示该样本至少有一个类别有确定标签。
     外部内腔 group_id=-2，非内腔 group_id=-1；二者都不参与型号及层位 loss。
     """
 
@@ -177,9 +181,9 @@ class OvenDataset(Dataset):
         self.food = np.zeros(n, dtype=np.float32)
         self.food_known = np.zeros(n, dtype=bool)
         self.container = np.zeros((n, len(container_classes)), dtype=np.float32)
-        self.container_known = np.zeros(n, dtype=bool)
+        self.container_mask = np.zeros((n, len(container_classes)), dtype=np.float32)
         self.accessory = np.zeros((n, len(accessory_classes)), dtype=np.float32)
-        self.accessory_known = np.zeros(n, dtype=bool)
+        self.accessory_mask = np.zeros((n, len(accessory_classes)), dtype=np.float32)
         self.rack_level = np.zeros(n, dtype=np.int64)
         self.rack_known = np.zeros(n, dtype=bool)
         self.rack_count = np.full(n, int(max_rack), dtype=np.int64)
@@ -202,14 +206,20 @@ class OvenDataset(Dataset):
             if label.food_exist is not None:
                 self.food[i] = float(label.food_exist)
                 self.food_known[i] = True
-            if label.container is not None:
-                self.container_known[i] = True
-                for name in label.container:
-                    self.container[i, container_index[name]] = 1.0
-            if label.accessory is not None:
-                self.accessory_known[i] = True
-                for name in label.accessory:
-                    self.accessory[i, accessory_index[name]] = 1.0
+            for names, occluded, index, target, mask in (
+                (label.container, label.container_occluded, container_index, self.container, self.container_mask),
+                (label.accessory, label.accessory_occluded, accessory_index, self.accessory, self.accessory_mask),
+            ):
+                if names is None:
+                    continue
+                cols = [index[name] for name in names]
+                target[i, cols] = 1.0
+                if occluded:
+                    mask[i, cols] = 1.0  # 标了“遮挡”：只有列出的类别确定
+                else:
+                    mask[i] = 1.0
+        self.container_known = self.container_mask.any(axis=1)
+        self.accessory_known = self.accessory_mask.any(axis=1)
 
     def __len__(self) -> int:
         return len(self.labels)
@@ -224,8 +234,10 @@ class OvenDataset(Dataset):
             "food_known": torch.tensor(self.food_known[index]),
             "container": torch.from_numpy(self.container[index]),
             "container_known": torch.tensor(self.container_known[index]),
+            "container_mask": torch.from_numpy(self.container_mask[index]),
             "accessory": torch.from_numpy(self.accessory[index]),
             "accessory_known": torch.tensor(self.accessory_known[index]),
+            "accessory_mask": torch.from_numpy(self.accessory_mask[index]),
             "rack_level": torch.tensor(self.rack_level[index]),
             "rack_known": torch.tensor(self.rack_known[index]),
             "rack_count": torch.tensor(self.rack_count[index]),

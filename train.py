@@ -177,6 +177,10 @@ def log_label_summary(split: str, labels: Sequence[OvenLabel]) -> None:
     logger.info("%s：食物=%s 层位=%s", split, s["food_exist"], s["rack_level"])
     logger.info("%s：容器=%s", split, s["container"])
     logger.info("%s：附件=%s", split, s["accessory"])
+    logger.info(
+        "%s：标了“遮挡”的图（未列出的类别不参与训练）：容器=%d 附件=%d",
+        split, s["occluded"]["container"], s["occluded"]["accessory"],
+    )
 
 
 def warn_data_coverage(

@@ -3,7 +3,7 @@
 推理后处理（设计文档第 3 节），PT 推理、ONNX 推理和训练结束时的测试集预测共用：
   1. Is-Oven 判为"否"：device_model = "无"，层位 = null；食物、容器、附件照常输出，附件不做设备屏蔽；
   2. 检索型号：top-1 相似度 < tau 时输出"未知型号"，层位 = null，附件不屏蔽，并标记待补库；
-  3. 型号已知：按 Device Profile 屏蔽该型号不支持的附件，再按各类阈值取正类；
+  3. 型号已知：按 Device Profile 屏蔽该型号不支持的附件（“遮挡”不是具体附件，不屏蔽），再按各类阈值取正类；
   4. 层位：腔内没有任何物品时为 null；否则在该型号的有效层位里取 argmax，
      最大概率低于阈值、或"层位 ≥ 1 但附件为空"时标记低置信度；
   5. 食物、容器按各自的阈值输出。
@@ -21,7 +21,7 @@ import torch
 
 from .data import OvenTransforms, read_image_rgb
 from .device import UNKNOWN_DEVICE, DeviceGallery, DeviceSpec, GalleryMatch
-from .labels import IMG_EXTS
+from .labels import IMG_EXTS, OCCLUDED
 from .metrics import masked_softmax, rack_mask
 from .model.oven import OUTPUT_KEYS, inference_outputs
 
@@ -114,9 +114,10 @@ class OvenPostprocessor:
             spec, score = self.profile[match.model], match.confidence
         result["device_model"], result["device_score"] = spec.name, _round(score)
 
-        if spec.accessories is not None:  # 型号已知：屏蔽该型号不支持的附件
+        if spec.accessories is not None:  # 型号已知：屏蔽该型号不支持的附件；“遮挡”表示认不出的附件，不屏蔽
             result["accessory_type"] = [
-                n for n, ok in zip(self.accessory_classes, accessory_ok) if ok and n in spec.accessories
+                n for n, ok in zip(self.accessory_classes, accessory_ok)
+                if ok and (n in spec.accessories or n == OCCLUDED)
             ]
 
         if not (result["food_exist"] or result["container_type"] or result["accessory_type"]):

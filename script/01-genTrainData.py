@@ -2,8 +2,8 @@
 
 源标注不修改。输出仍兼容 annotations 1.x 格式，并补齐明确的训练标签：
 未知设备保留食物/容器/附件，is_oven=true，rack_level=null；
-多层位图片保留其它任务标签，单层位任务不监督，并记录原始层位；
-已出现字段的 null 表示确认没有，缺失字段和“遮挡”保留为未标注。
+层位只识别最上层：多层位图片取最上层（层号从下往上数，0 = 底板层），原始层位另存备查；
+已出现字段的 null 表示确认没有，缺失字段保留为未标注；“遮挡”原样保留，由训练解析器处理。
 """
 from __future__ import annotations
 
@@ -169,11 +169,9 @@ def normalize_annotation(raw):
         levels = {_normalize_rack(value) for value in values}
         levels.discard(None)
         if len(levels) > 1:
-            # 当前 Rack Head 是单分类；多层图片不能任取一层，也不应丢失其它任务标签。
+            # 层位只识别最上层：取最大的层号；原始的多个层位另存备查。
             result.setdefault("training_preparation", {})["multi_rack_level"] = copy.deepcopy(original)
-            ann["rack_level"] = None
-        else:
-            ann["rack_level"] = next(iter(levels), None)
+        ann["rack_level"] = max(levels) if levels else None
     return result
 
 # ==================================================
@@ -327,7 +325,7 @@ def summarize(items):
     models = Counter(item["raw"].get("annotations", item["raw"])["device_model"] or "无" for item in items)
     multi_rack = sum("multi_rack_level" in item["raw"].get("training_preparation", {}) for item in items)
     return {"total": len(items), "device_model": dict(sorted(models.items())), "external_unknown": models["未知"],
-            "multi_rack_unsupervised": multi_rack}
+            "multi_rack_top_level": multi_rack}
 
 # ==================================================
 # main

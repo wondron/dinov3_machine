@@ -8,6 +8,9 @@
     用 food_name 表示食物，列表里用 "无" 表示空，rack_level 是字符串列表（如 ["3"]、["无"]）。
 显式 null 表示确认没有；容器、附件解析为空列表，食物解析为 false。
 解析后的 None 仅表示不适用 / 未标注（训练时由 loss 掩码排除）。
+容器、附件中的“遮挡”表示部分标注：列出的类别是正样本，未列出的类别不确定、不参与训练；
+“遮挡”在类别表里时（附件）本身也是一个正类别，表示最上层的附件被盖住、认不出类型。食物中的“遮挡”按未标注处理。
+层位只识别最上层：给了多个层位时取最上层（层号从下往上数，0 = 底板层）。
 """
 from __future__ import annotations
 
@@ -24,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 EXTERNAL_DEVICE_MODELS = frozenset({"未知", "未知型号"})
+OCCLUDED = "遮挡"
+FLOOR_LEVEL_TOKEN = "底板层"
 
 
 @dataclass
@@ -36,6 +41,8 @@ class OvenLabel:
     container: list[str] | None
     accessory: list[str] | None
     rack_level: int | None
+    container_occluded: bool = False  # 容器标了“遮挡”：未列出的容器类别不确定
+    accessory_occluded: bool = False  # 附件标了“遮挡”：未列出的附件类别不确定
 
     @property
     def is_external(self) -> bool:
@@ -49,8 +56,11 @@ class OvenLabel:
 
     @property
     def has_item(self) -> bool:
-        """画面中是否有任何物品：食物、容器或附件。"""
-        return bool(self.food_exist) or bool(self.container) or bool(self.accessory)
+        """画面中是否有任何物品：食物、容器或附件（包括被盖住、认不出的）。"""
+        return (
+            bool(self.food_exist) or bool(self.container) or bool(self.accessory)
+            or self.container_occluded or self.accessory_occluded
+        )
 
     @property
     def items_known(self) -> bool:
@@ -105,65 +115,68 @@ def _parse_names(
     classes: Sequence[str],
     schema: LabelSchema,
     report: Callable[[str, str, str], None],
-) -> list[str] | None:
+) -> tuple[list[str] | None, bool]:
+    """返回 (类别列表, 是否标了“遮挡”)；类别列表为 None 表示未标注。"""
     if key not in ann:
         report("warning", "missing_field", f"缺少 {key}，按未标注处理")
-        return None
-    
+        return None, False
+
     value = ann[key]
     if value is None:
-        return []
-    
+        return [], False
+
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, list):
         report("error", "bad_type", f"{key} 必须是列表，实际为 {type(value).__name__}")
-        return None
-    if any(isinstance(item, str) and item.strip() == "遮挡" for item in value):
-        report("warning", "遮挡", f"{key} 中包含“遮挡”，按未标注处理")
-        return None
+        return None, False
 
     names: list[str] = []
-    saw_none = False
+    saw_none = occluded = False
     for item in value:
         if schema.is_none(item):
             saw_none = True
             continue
         name = str(item).strip()
+        if name == OCCLUDED:
+            occluded = True  # 部分标注：列出的类别确定，未列出的类别不确定
+            if name not in classes:
+                continue  # 类别表里没有“遮挡”（如容器）时只作标记
         if name not in classes:
             report("error", "unknown_class", f"{key} 中的类别 {name!r} 不在类别表中")
         elif name not in names:
             names.append(name)
-    if saw_none and names:
-        report("warning", "none_with_names", f"{key} 同时包含“无”和具体类别 {names}，已忽略“无”")
-    return names
+    if saw_none and (names or occluded):
+        report("warning", "none_with_names", f"{key} 同时包含“无”和 {names or [OCCLUDED]}，已忽略“无”")
+    return names, occluded
 
 
-def _parse_rack_level(value: Any, schema: LabelSchema, report: Callable[[str, str, str], None]) -> int | None:
-    if isinstance(value, list):
-        values = [v for v in value if not schema.is_none(v)]
-        if not values:
-            return None
-        if len(values) > 1:
-            report("error", "bad_rack_level", f"rack_level 只能有一个层位，实际为 {value}")
-            return None
-        value = values[0]
-    if schema.is_none(value):
-        return None
+def _to_level(value: Any) -> int | None:
     if isinstance(value, bool):
-        level = None
-    elif isinstance(value, int):
+        return None
+    if isinstance(value, int):
         level = value
     elif isinstance(value, float) and value.is_integer():
         level = int(value)
+    elif isinstance(value, str) and value.strip() == FLOOR_LEVEL_TOKEN:
+        level = 0
     elif isinstance(value, str) and value.strip().isdigit():
         level = int(value.strip())
     else:
-        level = None
-    if level is None or level < 0:
+        return None
+    return level if level >= 0 else None
+
+
+def _parse_rack_level(value: Any, schema: LabelSchema, report: Callable[[str, str, str], None]) -> int | None:
+    """层位只识别最上层：给了多个层位时取最上层（层号从下往上数，0 = 底板层）。"""
+    values = [v for v in (value if isinstance(value, list) else [value]) if not schema.is_none(v)]
+    if not values:
+        return None
+    levels = [_to_level(v) for v in values]
+    if any(level is None for level in levels):
         report("error", "bad_rack_level", f"rack_level 必须是非负整数，实际为 {value!r}")
         return None
-    return level
+    return max(levels)
 
 
 def parse_annotation(json_path: str | Path, schema: LabelSchema) -> tuple[OvenLabel | None, list[LabelIssue]]:
@@ -221,8 +234,8 @@ def parse_annotation(json_path: str | Path, schema: LabelSchema) -> tuple[OvenLa
         food_exist = None
         report("warning", "missing_field", "缺少 food_exist / food_name，食物标签按未标注处理")
 
-    container = _parse_names(ann, "container_type", schema.container_classes, schema, report)
-    accessory = _parse_names(ann, "accessory_type", schema.accessory_classes, schema, report)
+    container, container_occluded = _parse_names(ann, "container_type", schema.container_classes, schema, report)
+    accessory, accessory_occluded = _parse_names(ann, "accessory_type", schema.accessory_classes, schema, report)
     rack_level = _parse_rack_level(ann.get("rack_level"), schema, report)
 
     if any(issue.level == "error" for issue in issues):
@@ -236,6 +249,8 @@ def parse_annotation(json_path: str | Path, schema: LabelSchema) -> tuple[OvenLa
         container=container,
         accessory=accessory,
         rack_level=rack_level,
+        container_occluded=container_occluded,
+        accessory_occluded=accessory_occluded,
     )
     return label, issues
 
@@ -268,14 +283,14 @@ def check_label_rules(label: OvenLabel, profile: Mapping[str, DeviceSpec]) -> li
             if label.rack_level == 0 and not spec.floor_usable:
                 report("error", "rack_floor_unusable", f"型号 {spec.name} 的 floor_usable=false，rack_level 不能为 0")
             if spec.accessories is not None and label.accessory:
-                unsupported = [a for a in label.accessory if a not in spec.accessories]
+                unsupported = [a for a in label.accessory if a not in spec.accessories and a != OCCLUDED]
                 if unsupported:
                     report(
                         "warning",
                         "accessory_unsupported",
                         f"附件 {unsupported} 不在型号 {spec.name} 的 Device Profile 支持列表中，推理时会被屏蔽",
                     )
-        if label.rack_level is not None and label.rack_level >= 1 and label.accessory == []:
+        if label.rack_level is not None and label.rack_level >= 1 and label.accessory == [] and not label.accessory_occluded:
             report("warning", "rack_without_accessory", f"rack_level={label.rack_level}（导轨层）但 accessory_type 为空")
         if label.rack_level is None and label.has_item:
             report("warning", "rack_missing", "一体机内部有物品但 rack_level 为空，不参与层位 loss")
@@ -359,5 +374,9 @@ def summarize_labels(labels: Sequence[OvenLabel]) -> dict[str, Any]:
         "food_exist": dict(Counter({True: "true", False: "false", None: "null"}[lb.food_exist] for lb in labels)),
         "container": dict(Counter(n for lb in labels for n in (lb.container or []))),
         "accessory": dict(Counter(n for lb in labels for n in (lb.accessory or []))),
+        "occluded": {
+            "container": sum(lb.container_occluded for lb in labels),
+            "accessory": sum(lb.accessory_occluded for lb in labels),
+        },
         "rack_level": dict(sorted(rack.items())),
     }

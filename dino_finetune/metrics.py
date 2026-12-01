@@ -59,21 +59,33 @@ def binary_stats(probs: np.ndarray, targets: np.ndarray, threshold: float) -> di
     }
 
 
+def class_mask(arrays: Mapping[str, np.ndarray], key: str) -> np.ndarray:
+    """多标签逐类别的有效掩码 [N, C]（bool）；没有 *_mask 时由逐样本的 *_known 展开。"""
+    known = np.asarray(arrays[f"{key}_known"], dtype=bool)[:, None]
+    mask = arrays.get(f"{key}_mask")
+    if mask is None:
+        return np.repeat(known, np.shape(arrays[key])[1], axis=1)
+    return (np.asarray(mask) > 0) & known
+
+
 def multilabel_report(
     probs: np.ndarray,
     targets: np.ndarray,
     names: Sequence[str],
     thresholds: Sequence[float],
+    mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
-    每类 P / R / F1 / AP。评估集中某类没有负样本时 AP 恒为 1、没有区分意义，记为 None；
-    mAP 只在同时有正、负样本的类别上取平均。
+    每类 P / R / F1 / AP，只统计该类有确定标签的样本（mask，标了“遮挡”时未列出的类别不计）。
+    评估集中某类没有负样本时 AP 恒为 1、没有区分意义，记为 None；mAP 只在同时有正、负样本的类别上取平均。
     """
+    mask = np.ones(np.shape(targets), dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
     per_class: dict[str, Any] = {}
     aps = []
     for c, name in enumerate(names):
-        stats = binary_stats(probs[:, c], targets[:, c], thresholds[c])
-        ap = average_precision(probs[:, c], targets[:, c]) if 0 < stats["positives"] < stats["n"] else None
+        sel = mask[:, c]
+        stats = binary_stats(probs[sel, c], targets[sel, c], thresholds[c])
+        ap = average_precision(probs[sel, c], targets[sel, c]) if 0 < stats["positives"] < stats["n"] else None
         if ap is not None:
             aps.append(ap)
         per_class[name] = {
@@ -269,17 +281,23 @@ def evaluate_outputs(
     known = arrays["container_known"]
     if known.any():
         thresholds = [calibration["container_thresholds"][n] for n in container_classes]
-        result = multilabel_report(arrays["container_prob"][known], arrays["container"][known] > 0.5, container_classes, thresholds)
+        result = multilabel_report(
+            arrays["container_prob"][known], arrays["container"][known] > 0.5, container_classes, thresholds,
+            class_mask(arrays, "container")[known],
+        )
         result["safety_recall"] = {name: result["per_class"][name]["recall"] for name in safety_classes}
         report["container"] = result
         flat["container_map"] = result["map"]
 
     known = arrays["accessory_known"]
+    mask = class_mask(arrays, "accessory")
     thresholds = [calibration["accessory_thresholds"][n] for n in accessory_classes]
     report["accessory"] = {}
     for key, sel in (("all", known), ("in_oven", known & is_oven), ("out_oven", known & ~is_oven)):
         if sel.any():
-            result = multilabel_report(arrays["accessory_prob"][sel], arrays["accessory"][sel] > 0.5, accessory_classes, thresholds)
+            result = multilabel_report(
+                arrays["accessory_prob"][sel], arrays["accessory"][sel] > 0.5, accessory_classes, thresholds, mask[sel],
+            )
             report["accessory"][key] = result
             flat["accessory_map" if key == "all" else f"accessory_map_{key}"] = result["map"]
 
@@ -399,18 +417,20 @@ def calibrate_thresholds(
     known = arrays["food_known"]
     cal["food_threshold"], sources["food"] = best_f1_threshold(arrays["food_prob"][known], arrays["food"][known] > 0.5, default)
 
-    known = arrays["container_known"]
+    mask = class_mask(arrays, "container")  # 逐类别：标了“遮挡”时未列出的类别不参与标定
     for c, name in enumerate(container_classes):
-        probs, targets = arrays["container_prob"][known, c], arrays["container"][known, c] > 0.5
+        sel = mask[:, c]
+        probs, targets = arrays["container_prob"][sel, c], arrays["container"][sel, c] > 0.5
         if name in safety_classes:
             thr, src = recall_target_threshold(probs, targets, eval_cfg["safety_recall_target"], default)
         else:
             thr, src = best_f1_threshold(probs, targets, default)
         cal["container_thresholds"][name], sources[f"container/{name}"] = thr, src
 
-    known = arrays["accessory_known"]
+    mask = class_mask(arrays, "accessory")
     for c, name in enumerate(accessory_classes):
-        thr, src = best_f1_threshold(arrays["accessory_prob"][known, c], arrays["accessory"][known, c] > 0.5, default)
+        sel = mask[:, c]
+        thr, src = best_f1_threshold(arrays["accessory_prob"][sel, c], arrays["accessory"][sel, c] > 0.5, default)
         cal["accessory_thresholds"][name], sources[f"accessory/{name}"] = thr, src
 
     sel = device_known & arrays["rack_known"]

@@ -11,6 +11,7 @@ import numpy as np
 OUTPUT_KEYS = ("is_oven_prob", "food_prob", "container_prob", "accessory_prob", "rack_raw", "proj", "cls")
 UNKNOWN_DEVICE = "未知型号"
 NOT_OVEN_DEVICE = "无"
+OCCLUDED = "遮挡"  # 附件被盖住、认不出类型；不是具体附件，不受 Device Profile 屏蔽
 
 
 @dataclass(frozen=True)
@@ -257,7 +258,8 @@ class OvenPostprocessor:
         result["device_model"], result["device_score"] = spec.name, _round(score)
         if spec.accessories is not None:
             result["accessory_type"] = [
-                n for n, ok in zip(self.accessory_classes, accessory_ok) if ok and n in spec.accessories
+                n for n, ok in zip(self.accessory_classes, accessory_ok)
+                if ok and (n in spec.accessories or n == OCCLUDED)
             ]
         if not (result["food_exist"] or result["container_type"] or result["accessory_type"]):
             return result

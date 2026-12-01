@@ -11,7 +11,7 @@ import numpy as np
 from dino_finetune.config import load_config, validate_config
 from dino_finetune.data import OvenDataset
 from dino_finetune.device import DeviceSpec
-from dino_finetune.labels import LabelSchema, check_label_rules, parse_annotation
+from dino_finetune.labels import LabelSchema, check_label_rules, parse_annotation, summarize_labels
 
 
 class ExternalLabelTests(unittest.TestCase):
@@ -23,16 +23,17 @@ class ExternalLabelTests(unittest.TestCase):
         self.schema = LabelSchema(["纸质容器"], ["烤盘", "遮挡"], ["无"])
         self.profile = {"公司A": DeviceSpec("公司A", 3, False, "G3", ("烤盘",))}
 
-    def parse(self, annotations):
+    def parse(self, annotations, schema=None):
         self.path.write_text(json.dumps({
             "annotation_version": "1.6", "annotations": annotations,
         }, ensure_ascii=False), encoding="utf-8")
-        return parse_annotation(self.path, self.schema)
+        return parse_annotation(self.path, schema or self.schema)
 
-    def dataset(self, labels):
+    def dataset(self, labels, schema=None):
+        schema = schema or self.schema
         return OvenDataset(
-            labels, transform=None, container_classes=self.schema.container_classes,
-            accessory_classes=self.schema.accessory_classes, profile=self.profile,
+            labels, transform=None, container_classes=schema.container_classes,
+            accessory_classes=schema.accessory_classes, profile=self.profile,
             group_names=["G3"], max_rack=8,
         )
 
@@ -95,17 +96,73 @@ class ExternalLabelTests(unittest.TestCase):
         self.assertFalse(data.container_known[0])
         self.assertFalse(data.accessory_known[0])
 
-    def test_occlusion_does_not_become_a_negative_or_positive(self):
+    OCCLUSION_SCHEMA = LabelSchema(["纸质容器", "铝箔纸"], ["烤盘", "烤架", "遮挡"], ["无"])
+
+    def test_occlusion_keeps_listed_classes_and_masks_the_rest(self):
+        schema = self.OCCLUSION_SCHEMA
         for food in ("遮挡", ["遮挡"], ["板栗", "遮挡"]):
             with self.subTest(food=food):
-                label, _ = self.parse({
+                label, issues = self.parse({
                     "device_model": "未知", "food_name": food,
-                    "container_type": "遮挡", "accessory_type": ["烤盘", "遮挡"],
-                })
+                    "container_type": ["铝箔纸", "遮挡"], "accessory_type": ["烤架", "遮挡"],
+                }, schema)
                 self.assertIsNotNone(label)
-                self.assertIsNone(label.food_exist)
-                self.assertIsNone(label.container)
-                self.assertIsNone(label.accessory)
+                self.assertFalse(any(issue.level == "error" for issue in issues))
+                self.assertIsNone(label.food_exist)  # 食物是二分类，“遮挡”仍按未标注
+                # 容器类别表里没有“遮挡”，只作标记；附件类别表里有，本身也是正类别
+                self.assertEqual((label.container, label.container_occluded), (["铝箔纸"], True))
+                self.assertEqual((label.accessory, label.accessory_occluded), (["烤架", "遮挡"], True))
+        data = self.dataset([label], schema)
+        self.assertFalse(data.food_known[0])
+        np.testing.assert_array_equal(data.container[0], [0, 1])
+        np.testing.assert_array_equal(data.container_mask[0], [0, 1])  # 纸质容器不确定
+        np.testing.assert_array_equal(data.accessory[0], [0, 1, 1])
+        np.testing.assert_array_equal(data.accessory_mask[0], [0, 1, 1])  # 烤盘不确定
+        self.assertTrue(data.container_known[0] and data.accessory_known[0])
+        self.assertEqual(summarize_labels([label])["occluded"], {"container": 1, "accessory": 1})
+
+    def test_occlusion_marker_alone_masks_every_unlisted_class(self):
+        schema = self.OCCLUSION_SCHEMA
+        label, _ = self.parse({"device_model": "未知", "container_type": "遮挡", "accessory_type": ["遮挡"]}, schema)
+        self.assertEqual((label.container, label.container_occluded), ([], True))
+        self.assertEqual(label.accessory, ["遮挡"])
+        self.assertTrue(label.has_item)
+        data = self.dataset([label], schema)
+        np.testing.assert_array_equal(data.container_mask[0], [0, 0])
+        self.assertFalse(data.container_known[0])  # 容器全部不确定：不参与容器训练
+        np.testing.assert_array_equal(data.accessory[0], [0, 0, 1])
+        np.testing.assert_array_equal(data.accessory_mask[0], [0, 0, 1])
+
+    def test_without_occlusion_every_class_is_supervised(self):
+        schema = self.OCCLUSION_SCHEMA
+        label, _ = self.parse({"device_model": "未知", "container_type": ["铝箔纸"], "accessory_type": ["烤架"]}, schema)
+        self.assertFalse(label.container_occluded or label.accessory_occluded)
+        data = self.dataset([label], schema)
+        np.testing.assert_array_equal(data.accessory[0], [0, 1, 0])  # “遮挡”类别是负样本
+        np.testing.assert_array_equal(data.accessory_mask[0], [1, 1, 1])
+        np.testing.assert_array_equal(data.container_mask[0], [1, 1])
+
+    def test_occluded_accessory_counts_as_an_accessory_in_label_rules(self):
+        for schema, accessory in ((self.schema, ["遮挡"]), (LabelSchema(["纸质容器"], ["烤盘"], ["无"]), ["遮挡"])):
+            with self.subTest(classes=schema.accessory_classes):
+                label, _ = self.parse({
+                    "device_model": "公司A", "food_name": None, "container_type": [],
+                    "accessory_type": accessory, "rack_level": 2,
+                }, schema)
+                codes = [issue.code for issue in check_label_rules(label, self.profile)]
+                self.assertNotIn("accessory_unsupported", codes)
+                self.assertNotIn("rack_without_accessory", codes)
+                self.assertNotIn("rack_on_empty", codes)
+
+    def test_multiple_rack_levels_keep_the_top_layer(self):
+        for value, expected in ((["1", "3"], 3), (["底板层", "2"], 2), ([0, 1], 1), ("底板层", 0), (["无", "2"], 2)):
+            with self.subTest(value=value):
+                label, issues = self.parse({"device_model": "公司A", "rack_level": value})
+                self.assertEqual(label.rack_level, expected)
+                self.assertNotIn("bad_rack_level", [issue.code for issue in issues])
+        label, issues = self.parse({"device_model": "公司A", "rack_level": ["1", "错误"]})
+        self.assertIsNone(label)
+        self.assertIn("bad_rack_level", [issue.code for issue in issues])
 
     def test_invalid_multilabel_types_report_errors_instead_of_throwing(self):
         for value in (1, True, 1.5, {"遮挡": True}):

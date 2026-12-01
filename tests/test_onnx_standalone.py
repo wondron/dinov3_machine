@@ -299,6 +299,38 @@ print(json.dumps(classifier.detect(np.zeros((4, 6, 3), dtype=np.uint8))))
         self.assertEqual(result["rack_level_score"], 0.5)
         self.assertTrue(result["low_confidence"])
 
+    def occluded_kwargs(self, galleries, profile):
+        calibration = {**self.calibration, "accessory_thresholds": {"tray": 0.5, "遮挡": 0.5}}
+        return dict(calibration=calibration, profile=profile, container_classes=["bowl", "foil"],
+                    accessory_classes=["tray", "遮挡"], galleries=galleries)
+
+    def test_occluded_accessory_is_not_masked_by_device_profile(self):
+        galleries, _ = self.post_module.load_gallery_bundle(self.bundle)
+        profile = self.post_module.load_device_profile(
+            self.bundle / "device_profile.json", max_rack=3, accessory_classes=["tray", "遮挡"],
+        )
+        post = self.post_module.OvenPostprocessor(**self.occluded_kwargs(galleries, profile))
+        outputs = fixture_outputs()
+        outputs["accessory_prob"][:] = [[0.1, 0.9]]  # 只有“遮挡”过阈值
+        result = post(outputs, device_model="A")[0]  # 型号 A 的附件支持列表只有 tray
+        self.assertEqual(result["accessory_type"], ["遮挡"])
+        self.assertEqual(result["rack_level"], 2)
+        self.assertFalse(result["low_confidence"])  # 有“遮挡”就不算“导轨层却没有附件”
+        if importlib.util.find_spec("torch"):
+            from dino_finetune.device import load_device_profile
+            from dino_finetune.inference import OvenPostprocessor, load_gallery_bundle
+            ref_galleries, _ = load_gallery_bundle(self.bundle)
+            ref_profile = load_device_profile(
+                self.bundle / "device_profile.json", max_rack=3, accessory_classes=["tray", "遮挡"],
+            )
+            reference = OvenPostprocessor(**self.occluded_kwargs(ref_galleries, ref_profile))
+            for device in (None, "A", "B"):
+                with self.subTest(device_model=device):
+                    self.assertEqual(
+                        post(outputs, device_model=device, with_scores=True),
+                        reference(outputs, device_model=device, with_scores=True),
+                    )
+
     def test_gallery_votes_by_cavity_group_and_uses_configured_feature(self):
         index_path = self.bundle / "gallery.json"
         index = json.loads(index_path.read_text(encoding="utf-8"))

@@ -162,6 +162,22 @@ def normalize_value(v):
         return sorted([str(x) for x in v])
     return str(v)
 
+
+OCCLUDED = "遮挡"
+
+
+def top_rack_level(value):
+    """层位只看最上层：多个层位取最大的层号（从下往上数，0 = 底板层）；没有层位时返回 None。"""
+    levels = []
+    for v in (value if isinstance(value, list) else [value]):
+        text = "" if v is None else str(v).strip()
+        if text == "底板层":
+            levels.append(0)
+        elif text.isdigit():
+            levels.append(int(text))
+    return str(max(levels)) if levels else None
+
+
 def evaluate_results(run, results):
     metrics = {
         "device_model": [0, 0],
@@ -169,6 +185,7 @@ def evaluate_results(run, results):
         "accessory_type": [0, 0],
         "rack_level": [0, 0],
     }
+    classes = {"container_type": set(run.schema.container_classes), "accessory_type": set(run.schema.accessory_classes)}
 
     if VIS_DIR:
         vis_dir = project_path(VIS_DIR)
@@ -193,10 +210,10 @@ def evaluate_results(run, results):
         error_keys = set()
         error_logs = []
         for key in metrics:
-            pred = normalize_value(item.get(key))
+            pred = raw_pred = normalize_value(item.get(key))
             label = normalize_value(gt.get(key))
-            if key == "rack_level" and isinstance(label, list) and len(label) == 1:
-                label = label[0]
+            if key == "rack_level":
+                label = top_rack_level(gt.get(key))
             if key == "container_type" and label == ["无"]:
                 label = []
                 
@@ -210,7 +227,12 @@ def evaluate_results(run, results):
                 pred = ["油纸"]
             
             metrics[key][1] += 1
-            if pred == label:
+            if key in classes and isinstance(label, list) and OCCLUDED in label:
+                # 标了“遮挡”：列出的类别必须预测出来；未列出的类别不确定，不计对错
+                correct = {x for x in label if x in classes[key]} <= set(raw_pred or [])
+            else:
+                correct = pred == label
+            if correct:
                 metrics[key][0] += 1
             else:
                 err_num += 1
