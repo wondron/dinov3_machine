@@ -285,13 +285,16 @@ print(json.dumps(classifier.detect(np.zeros((4, 6, 3), dtype=np.uint8))))
         self.assertIsNone(result["rack_level"])
         self.assertFalse(result["low_confidence"])
 
-    def test_rack_masks_and_both_low_confidence_conditions(self):
+    def test_rack_is_only_reported_with_an_accessory_and_low_confidence_is_score_based(self):
         post = self.postprocessor()
-        missing_accessory = fixture_outputs()
-        missing_accessory["accessory_prob"][:] = 0
-        result = post(missing_accessory, device_model="A")[0]
-        self.assertEqual(result["rack_level"], 2)
-        self.assertTrue(result["low_confidence"])
+        food_only = fixture_outputs()  # 食物、容器都在，但没有附件：层位指附件所在层，输出 null
+        food_only["accessory_prob"][:] = 0
+        result = post(food_only, device_model="A")[0]
+        self.assertTrue(result["food_exist"])
+        self.assertEqual(result["container_type"], ["bowl"])
+        self.assertIsNone(result["rack_level"])
+        self.assertIsNone(result["rack_level_score"])
+        self.assertFalse(result["low_confidence"])
         uncertain = fixture_outputs()
         uncertain["rack_raw"][:] = 0
         result = post(uncertain, device_model="A")[0]
@@ -314,8 +317,8 @@ print(json.dumps(classifier.detect(np.zeros((4, 6, 3), dtype=np.uint8))))
         outputs["accessory_prob"][:] = [[0.1, 0.9]]  # 只有“遮挡”过阈值
         result = post(outputs, device_model="A")[0]  # 型号 A 的附件支持列表只有 tray
         self.assertEqual(result["accessory_type"], ["遮挡"])
-        self.assertEqual(result["rack_level"], 2)
-        self.assertFalse(result["low_confidence"])  # 有“遮挡”就不算“导轨层却没有附件”
+        self.assertEqual(result["rack_level"], 2)  # 只检测到“遮挡”也算有附件，照常输出层位
+        self.assertFalse(result["low_confidence"])
         if importlib.util.find_spec("torch"):
             from dino_finetune.device import load_device_profile
             from dino_finetune.inference import OvenPostprocessor, load_gallery_bundle

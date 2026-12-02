@@ -4,8 +4,8 @@
   1. Is-Oven 判为"否"：device_model = "无"，层位 = null；食物、容器、附件照常输出，附件不做设备屏蔽；
   2. 检索型号：top-1 相似度 < tau 时输出"未知型号"，层位 = null，附件不屏蔽，并标记待补库；
   3. 型号已知：按 Device Profile 屏蔽该型号不支持的附件（“遮挡”不是具体附件，不屏蔽），再按各类阈值取正类；
-  4. 层位：腔内没有任何物品时为 null；否则在该型号的有效层位里取 argmax，
-     最大概率低于阈值、或"层位 ≥ 1 但附件为空"时标记低置信度；
+  4. 层位指附件所在的层：没有检测到任何附件时为 null（检测到“遮挡”也算有附件）；否则在该型号的有效层位里取 argmax，
+     最大概率低于阈值时标记低置信度；
   5. 食物、容器按各自的阈值输出。
 """
 from __future__ import annotations
@@ -120,15 +120,13 @@ class OvenPostprocessor:
                 if ok and (n in spec.accessories or n == OCCLUDED)
             ]
 
-        if not (result["food_exist"] or result["container_type"] or result["accessory_type"]):
-            return result  # 空腔：层位 = null
+        if not result["accessory_type"]:
+            return result  # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上）时层位 = null
         logits = np.where(rack_mask(spec, len(out["rack_raw"])), out["rack_raw"], -np.inf)
         prob = masked_softmax(logits[None])[0]
         level = int(prob.argmax())
         result["rack_level"], result["rack_level_score"] = level, _round(prob[level])
-        result["low_confidence"] = bool(
-            prob[level] < self.cal["rack_conf_threshold"] or (level >= 1 and not result["accessory_type"])
-        )
+        result["low_confidence"] = bool(prob[level] < self.cal["rack_conf_threshold"])
         return result
 
     def _scores(self, out: Mapping[str, np.ndarray]) -> dict[str, Any]:

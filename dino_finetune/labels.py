@@ -290,12 +290,15 @@ def check_label_rules(label: OvenLabel, profile: Mapping[str, DeviceSpec]) -> li
                         "accessory_unsupported",
                         f"附件 {unsupported} 不在型号 {spec.name} 的 Device Profile 支持列表中，推理时会被屏蔽",
                     )
-        if label.rack_level is not None and label.rack_level >= 1 and label.accessory == [] and not label.accessory_occluded:
-            report("warning", "rack_without_accessory", f"rack_level={label.rack_level}（导轨层）但 accessory_type 为空")
-        if label.rack_level is None and label.has_item:
-            report("warning", "rack_missing", "一体机内部有物品但 rack_level 为空，不参与层位 loss")
-        if label.rack_level is not None and label.items_known and not label.has_item:
-            report("warning", "rack_on_empty", "空腔图片的 rack_level 应为 null")
+        # 层位指最上层附件所在的位置：没有附件（含空腔、食物直接放在底板上）时为 null；
+        # 附件被盖住且看不出层位、或镜头被食物整个挡住时也为 null。
+        if label.rack_level is not None and label.accessory == [] and not label.accessory_occluded:
+            report(
+                "warning", "rack_without_accessory",
+                f"rack_level={label.rack_level} 但 accessory_type 为空：没有附件时层位应为 null",
+            )
+        if label.rack_level is None and any(name != OCCLUDED for name in label.accessory or []):
+            report("warning", "rack_missing", "附件可见但 rack_level 为空，不参与层位 loss")
     else:
         if label.device_model is not None:
             report("error", "device_not_oven", "is_oven=false 时 device_model 必须为 null")

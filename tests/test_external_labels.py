@@ -152,7 +152,32 @@ class ExternalLabelTests(unittest.TestCase):
                 codes = [issue.code for issue in check_label_rules(label, self.profile)]
                 self.assertNotIn("accessory_unsupported", codes)
                 self.assertNotIn("rack_without_accessory", codes)
-                self.assertNotIn("rack_on_empty", codes)
+
+    def test_rack_is_the_accessory_level(self):
+        """层位指附件所在层：没有附件为 null；附件平放在底板上为 0；附件被盖住但看得出层位就标层号。"""
+        profile = {"公司B": DeviceSpec("公司B", 3, True, "G3", ("烤盘",))}
+        cases = [
+            # (附件, 层位, 期望的层位警告)
+            (["无"], ["无"], []),                          # 没有附件，食物直接放在底板上
+            (["无"], ["0"], ["rack_without_accessory"]),   # 没有附件却标了底板层
+            (["无"], ["2"], ["rack_without_accessory"]),
+            (["烤盘"], ["0"], []),                         # 附件平放在底板上
+            (["烤盘"], ["无"], ["rack_missing"]),          # 附件看得见却没标层位
+            (["遮挡"], ["2"], []),                         # 附件被盖住，但看得出在第 2 层
+            (["遮挡"], ["无"], []),                        # 附件被盖住，也看不出层位
+        ]
+        for accessory, rack, expected in cases:
+            with self.subTest(accessory=accessory, rack=rack):
+                label, _ = self.parse({
+                    "device_model": "公司B", "food_name": "板栗", "container_type": ["纸质容器"],
+                    "accessory_type": accessory, "rack_level": rack,
+                })
+                codes = [issue.code for issue in check_label_rules(label, profile) if issue.code.startswith("rack_")]
+                self.assertEqual(codes, expected)
+        empty, _ = self.parse({
+            "device_model": "公司B", "food_name": "无", "container_type": ["无"], "accessory_type": ["无"], "rack_level": ["1"],
+        })
+        self.assertEqual([issue.code for issue in check_label_rules(empty, profile)], ["rack_without_accessory"])
 
     def test_multiple_rack_levels_keep_the_top_layer(self):
         for value, expected in ((["1", "3"], 3), (["底板层", "2"], 2), ([0, 1], 1), ("底板层", 0), (["无", "2"], 2)):

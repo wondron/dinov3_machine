@@ -261,8 +261,8 @@ class OvenPostprocessor:
                 n for n, ok in zip(self.accessory_classes, accessory_ok)
                 if ok and (n in spec.accessories or n == OCCLUDED)
             ]
-        if not (result["food_exist"] or result["container_type"] or result["accessory_type"]):
-            return result
+        if not result["accessory_type"]:
+            return result  # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上）时层位 = null
         valid = np.arange(len(out["rack_raw"])) <= spec.rack_count
         valid[0] &= spec.floor_usable
         logits = np.where(valid, out["rack_raw"], -np.inf)
@@ -270,9 +270,7 @@ class OvenPostprocessor:
         prob = exp / exp.sum()
         level = int(prob.argmax())
         result["rack_level"], result["rack_level_score"] = level, _round(prob[level])
-        result["low_confidence"] = bool(
-            prob[level] < self.cal["rack_conf_threshold"] or (level >= 1 and not result["accessory_type"])
-        )
+        result["low_confidence"] = bool(prob[level] < self.cal["rack_conf_threshold"])
         return result
 
     def _scores(self, out: Mapping[str, np.ndarray]) -> dict[str, Any]:
