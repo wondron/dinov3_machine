@@ -140,7 +140,7 @@ result = clf.detect(image_bgr)
 - 非一体机：`device_model="无"`，`rack_level=null`；仍输出食物、容器、附件。
 - 未知型号：`device_model="未知型号"`，`pending_gallery=true`，`rack_level=null`。包括其他厂商的一体机（标注中的“未知”）和尚未入库的本公司型号；业务方可据此收集待补库图片，`detect` 本身不复制文件。
 - 已知型号：屏蔽不支持的附件，在该型号有效层位上重新 softmax 后选择层位。层位指最上层附件所在的层（0 为平放在底板上）。没有检测到附件时层位为 `null`，包括空腔、食物直接放在底板上；层位置信度低于阈值时 `low_confidence=true`。
-- 附件中的 `"遮挡"` 表示最上层的附件被盖住、认不出类型：它不是具体附件，不受 `device_profile.json` 的附件列表屏蔽，也算作检测到附件，照常输出层位。
+- 附件中的 `"遮挡"` 表示有附件被盖住、认不出类型，不限哪一层，可能和其他附件同时输出（如 `["烤架", "遮挡"]`）：它不是具体附件，不受 `device_profile.json` 的附件列表屏蔽，也算作检测到附件，照常输出层位。
 - `device_score`：检索成功时为获胜内腔组的加权票数占比；未知型号时为 top-1 余弦相似度（无可用特征库时为 `null`）；指定型号时为 `1.0`。
 - `with_scores=True` 会增加 `scores`，包含 `is_oven`、`food`、按类别名索引的 `container` 和 `accessory` 概率。所有返回值都可直接 `json.dumps`。
 
