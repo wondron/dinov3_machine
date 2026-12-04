@@ -39,7 +39,7 @@ device_profile: configs/device_profile.json
 # 数据：<root>/<split>/*.json，每个 JSON 旁边放同名图片
 # =========================
 data:
-  root: data/01-train_data/20261017      # 对应生成器输出；重跑后请使用实际打印的目录，也可写列表合并多个批次
+  root: C:/Users/47202/PROJECT/foodclass/02-traindata/20261203      # 对应生成器输出；重跑后请使用实际打印的目录，也可写列表合并多个批次
   train_split: train
   val_split: val
   test_split: test                     # 留空则不做测试集评估
