@@ -302,37 +302,65 @@ print(json.dumps(classifier.detect(np.zeros((4, 6, 3), dtype=np.uint8))))
         self.assertEqual(result["rack_level_score"], 0.5)
         self.assertTrue(result["low_confidence"])
 
-    def occluded_kwargs(self, galleries, profile):
-        calibration = {**self.calibration, "accessory_thresholds": {"tray": 0.5, "遮挡": 0.5}}
-        return dict(calibration=calibration, profile=profile, container_classes=["bowl", "foil"],
-                    accessory_classes=["tray", "遮挡"], galleries=galleries)
+    def postprocessors_with_accessories(self, accessory_classes):
+        """换一张附件类别表（阈值都取 0.5），返回 (独立部署版后处理, 训练项目里的同一后处理)；没装 torch 时后者为 None。"""
+        calibration = {**self.calibration, "accessory_thresholds": dict.fromkeys(accessory_classes, 0.5)}
+
+        def build(load_gallery_bundle, load_device_profile, postprocessor_class):
+            galleries, _ = load_gallery_bundle(self.bundle)
+            profile = load_device_profile(
+                self.bundle / "device_profile.json", max_rack=3, accessory_classes=accessory_classes,
+            )
+            return postprocessor_class(calibration=calibration, profile=profile, container_classes=["bowl", "foil"],
+                                       accessory_classes=accessory_classes, galleries=galleries)
+
+        module = self.post_module
+        standalone = build(module.load_gallery_bundle, module.load_device_profile, module.OvenPostprocessor)
+        if not importlib.util.find_spec("torch"):
+            return standalone, None
+        from dino_finetune.device import load_device_profile
+        from dino_finetune.inference import OvenPostprocessor, load_gallery_bundle
+        return standalone, build(load_gallery_bundle, load_device_profile, OvenPostprocessor)
+
+    def assert_matches_reference(self, standalone, reference, outputs):
+        if reference is None:
+            return
+        for device in (None, "A", "B"):
+            with self.subTest(device_model=device):
+                self.assertEqual(
+                    standalone(outputs, device_model=device, with_scores=True),
+                    reference(outputs, device_model=device, with_scores=True),
+                )
 
     def test_occluded_accessory_is_not_masked_by_device_profile(self):
-        galleries, _ = self.post_module.load_gallery_bundle(self.bundle)
-        profile = self.post_module.load_device_profile(
-            self.bundle / "device_profile.json", max_rack=3, accessory_classes=["tray", "遮挡"],
-        )
-        post = self.post_module.OvenPostprocessor(**self.occluded_kwargs(galleries, profile))
+        post, reference = self.postprocessors_with_accessories(["tray", "遮挡"])
         outputs = fixture_outputs()
         outputs["accessory_prob"][:] = [[0.1, 0.9]]  # 只有“遮挡”过阈值
         result = post(outputs, device_model="A")[0]  # 型号 A 的附件支持列表只有 tray
         self.assertEqual(result["accessory_type"], ["遮挡"])
         self.assertEqual(result["rack_level"], 2)  # 只检测到“遮挡”也算有附件，照常输出层位
         self.assertFalse(result["low_confidence"])
-        if importlib.util.find_spec("torch"):
-            from dino_finetune.device import load_device_profile
-            from dino_finetune.inference import OvenPostprocessor, load_gallery_bundle
-            ref_galleries, _ = load_gallery_bundle(self.bundle)
-            ref_profile = load_device_profile(
-                self.bundle / "device_profile.json", max_rack=3, accessory_classes=["tray", "遮挡"],
-            )
-            reference = OvenPostprocessor(**self.occluded_kwargs(ref_galleries, ref_profile))
-            for device in (None, "A", "B"):
-                with self.subTest(device_model=device):
-                    self.assertEqual(
-                        post(outputs, device_model=device, with_scores=True),
-                        reference(outputs, device_model=device, with_scores=True),
-                    )
+        self.assert_matches_reference(post, reference, outputs)
+
+    def test_rotisserie_accessories_are_reported_but_do_not_decide_the_rack(self):
+        post, reference = self.postprocessors_with_accessories(["tray", "转轴烤叉", "旋转烤串"])
+        only_rotisserie = fixture_outputs()
+        only_rotisserie["accessory_prob"] = np.array([[0.1, 0.9, 0.9]], dtype=np.float32)
+        result = post(only_rotisserie, device_model="B")[0]  # 型号 B 不限附件
+        self.assertEqual(result["accessory_type"], ["转轴烤叉", "旋转烤串"])  # 照常输出是否出现
+        self.assertIsNone(result["rack_level"])  # 只有转轴类附件：层位 = null
+        self.assertIsNone(result["rack_level_score"])
+        self.assertFalse(result["low_confidence"])
+
+        with_tray = fixture_outputs()
+        with_tray["accessory_prob"] = np.array([[0.8, 0.9, 0.1]], dtype=np.float32)
+        result = post(with_tray, device_model="B")[0]
+        self.assertEqual(result["accessory_type"], ["tray", "转轴烤叉"])
+        self.assertEqual(result["rack_level"], 3)  # 同时有其他附件：照常输出层位
+        self.assertFalse(result["low_confidence"])
+        for name, outputs in (("only_rotisserie", only_rotisserie), ("with_tray", with_tray)):
+            with self.subTest(case=name):
+                self.assert_matches_reference(post, reference, outputs)
 
     def test_gallery_votes_by_cavity_group_and_uses_configured_feature(self):
         index_path = self.bundle / "gallery.json"

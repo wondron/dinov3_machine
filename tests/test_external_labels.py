@@ -154,8 +154,10 @@ class ExternalLabelTests(unittest.TestCase):
                 self.assertNotIn("rack_without_accessory", codes)
 
     def test_rack_is_the_accessory_level(self):
-        """层位指附件所在层：没有附件为 null；附件平放在底板上为 0；附件被盖住但看得出层位就标层号。"""
-        profile = {"公司B": DeviceSpec("公司B", 3, True, "G3", ("烤盘",))}
+        """层位指附件所在层：没有附件为 null；附件平放在底板上为 0；附件被盖住但看得出层位就标层号；
+        转轴烤叉、旋转烤串只看是否出现，判定层位时不算附件。"""
+        schema = LabelSchema(["纸质容器"], ["烤盘", "转轴烤叉", "旋转烤串", "遮挡"], ["无"])
+        profile = {"公司B": DeviceSpec("公司B", 3, True, "G3", ("烤盘", "转轴烤叉", "旋转烤串"))}
         cases = [
             # (附件, 层位, 期望的层位警告)
             (["无"], ["无"], []),                          # 没有附件，食物直接放在底板上
@@ -165,18 +167,27 @@ class ExternalLabelTests(unittest.TestCase):
             (["烤盘"], ["无"], ["rack_missing"]),          # 附件看得见却没标层位
             (["遮挡"], ["2"], []),                         # 附件被盖住，但看得出在第 2 层
             (["遮挡"], ["无"], []),                        # 附件被盖住，也看不出层位
+            (["转轴烤叉"], ["无"], []),                    # 只有转轴类附件：层位为 null
+            (["转轴烤叉", "旋转烤串"], ["无"], []),
+            (["旋转烤串"], ["2"], ["rack_without_accessory"]),
+            (["转轴烤叉", "烤盘"], ["1"], []),             # 和其他附件同时出现：层位按其他附件判定
+            (["转轴烤叉", "烤盘"], ["无"], ["rack_missing"]),
+            (["旋转烤串", "遮挡"], ["2"], []),
+            (["旋转烤串", "遮挡"], ["无"], []),
         ]
         for accessory, rack, expected in cases:
             with self.subTest(accessory=accessory, rack=rack):
-                label, _ = self.parse({
+                label, issues = self.parse({
                     "device_model": "公司B", "food_name": "板栗", "container_type": ["纸质容器"],
                     "accessory_type": accessory, "rack_level": rack,
-                })
-                codes = [issue.code for issue in check_label_rules(label, profile) if issue.code.startswith("rack_")]
+                }, schema)
+                self.assertEqual(issues, [])
+                self.assertEqual(label.accessory, [a for a in accessory if a != "无"])  # 转轴类附件照常作为附件标签
+                codes = [issue.code for issue in check_label_rules(label, profile)]
                 self.assertEqual(codes, expected)
         empty, _ = self.parse({
             "device_model": "公司B", "food_name": "无", "container_type": ["无"], "accessory_type": ["无"], "rack_level": ["1"],
-        })
+        }, schema)
         self.assertEqual([issue.code for issue in check_label_rules(empty, profile)], ["rack_without_accessory"])
 
     def test_multiple_rack_levels_keep_the_top_layer(self):

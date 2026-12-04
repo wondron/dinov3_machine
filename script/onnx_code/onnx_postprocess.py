@@ -12,6 +12,7 @@ OUTPUT_KEYS = ("is_oven_prob", "food_prob", "container_prob", "accessory_prob", 
 UNKNOWN_DEVICE = "未知型号"
 NOT_OVEN_DEVICE = "无"
 OCCLUDED = "遮挡"  # 附件被盖住、认不出类型；不是具体附件，不受 Device Profile 屏蔽
+RACK_EXEMPT_ACCESSORIES = frozenset({"转轴烤叉", "旋转烤串"})  # 装在转轴上、不插搁架：只看是否出现，判定层位时不算附件
 
 
 @dataclass(frozen=True)
@@ -261,8 +262,9 @@ class OvenPostprocessor:
                 n for n, ok in zip(self.accessory_classes, accessory_ok)
                 if ok and (n in spec.accessories or n == OCCLUDED)
             ]
-        if not result["accessory_type"]:
-            return result  # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上）时层位 = null
+        if all(n in RACK_EXEMPT_ACCESSORIES for n in result["accessory_type"]):
+            # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上），或只有转轴烤叉/旋转烤串时层位 = null
+            return result
         valid = np.arange(len(out["rack_raw"])) <= spec.rack_count
         valid[0] &= spec.floor_usable
         logits = np.where(valid, out["rack_raw"], -np.inf)

@@ -4,8 +4,8 @@
   1. Is-Oven 判为"否"：device_model = "无"，层位 = null；食物、容器、附件照常输出，附件不做设备屏蔽；
   2. 检索型号：top-1 相似度 < tau 时输出"未知型号"，层位 = null，附件不屏蔽，并标记待补库；
   3. 型号已知：按 Device Profile 屏蔽该型号不支持的附件（“遮挡”不是具体附件，不屏蔽），再按各类阈值取正类；
-  4. 层位指附件所在的层：没有检测到任何附件时为 null（检测到“遮挡”也算有附件）；否则在该型号的有效层位里取 argmax，
-     最大概率低于阈值时标记低置信度；
+  4. 层位指附件所在的层：没有检测到附件时为 null（检测到“遮挡”也算有附件；转轴烤叉、旋转烤串只看是否出现，不算）；
+     否则在该型号的有效层位里取 argmax，最大概率低于阈值时标记低置信度；
   5. 食物、容器按各自的阈值输出。
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ import torch
 
 from .data import OvenTransforms, read_image_rgb
 from .device import UNKNOWN_DEVICE, DeviceGallery, DeviceSpec, GalleryMatch
-from .labels import IMG_EXTS, OCCLUDED
+from .labels import IMG_EXTS, OCCLUDED, RACK_EXEMPT_ACCESSORIES
 from .metrics import masked_softmax, rack_mask
 from .model.oven import OUTPUT_KEYS, inference_outputs
 
@@ -120,8 +120,9 @@ class OvenPostprocessor:
                 if ok and (n in spec.accessories or n == OCCLUDED)
             ]
 
-        if not result["accessory_type"]:
-            return result  # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上）时层位 = null
+        if all(n in RACK_EXEMPT_ACCESSORIES for n in result["accessory_type"]):
+            # 层位指附件所在层：没有检测到附件（含空腔、食物直接放在底板上），或只有转轴烤叉/旋转烤串时层位 = null
+            return result
         logits = np.where(rack_mask(spec, len(out["rack_raw"])), out["rack_raw"], -np.inf)
         prob = masked_softmax(logits[None])[0]
         level = int(prob.argmax())

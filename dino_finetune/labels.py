@@ -11,6 +11,7 @@
 容器、附件中的“遮挡”表示部分标注：列出的类别是正样本，未列出的类别不确定、不参与训练；
 “遮挡”在类别表里时（附件）本身也是一个正类别，表示有附件被盖住、认不出类型，不限哪一层。食物中的“遮挡”按未标注处理。
 层位只识别最上层：给了多个层位时取最上层（层号从下往上数，0 = 底板层）。
+转轴烤叉、旋转烤串只看是否出现，不算占层位的附件：判定层位时先排除它们，其余按附件所在层判定。
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 EXTERNAL_DEVICE_MODELS = frozenset({"未知", "未知型号"})
 OCCLUDED = "遮挡"
+RACK_EXEMPT_ACCESSORIES = frozenset({"转轴烤叉", "旋转烤串"})  # 装在转轴上、不插搁架：只看是否出现，判定层位时不算附件
 FLOOR_LEVEL_TOKEN = "底板层"
 
 
@@ -291,13 +293,15 @@ def check_label_rules(label: OvenLabel, profile: Mapping[str, DeviceSpec]) -> li
                         f"附件 {unsupported} 不在型号 {spec.name} 的 Device Profile 支持列表中，推理时会被屏蔽",
                     )
         # 层位指最上层附件所在的位置：没有附件（含空腔、食物直接放在底板上）时为 null；
+        # 转轴烤叉、旋转烤串不算：只有它们时层位为 null，和其他附件同时出现时按其他附件判定；
         # 附件被盖住且看不出层位、或镜头被食物整个挡住时也为 null。
-        if label.rack_level is not None and label.accessory == [] and not label.accessory_occluded:
+        on_rack = None if label.accessory is None else [a for a in label.accessory if a not in RACK_EXEMPT_ACCESSORIES]
+        if label.rack_level is not None and on_rack == [] and not label.accessory_occluded:
             report(
                 "warning", "rack_without_accessory",
-                f"rack_level={label.rack_level} 但 accessory_type 为空：没有附件时层位应为 null",
+                f"rack_level={label.rack_level} 但没有占层位的附件：没有附件、或只有转轴烤叉/旋转烤串时层位应为 null",
             )
-        if label.rack_level is None and any(name != OCCLUDED for name in label.accessory or []):
+        if label.rack_level is None and any(name != OCCLUDED for name in on_rack or []):
             report("warning", "rack_missing", "附件可见但 rack_level 为空，不参与层位 loss")
     else:
         if label.device_model is not None:
