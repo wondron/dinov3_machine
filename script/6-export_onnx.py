@@ -3,17 +3,20 @@
 导出 ONNX 部署包到 <run>/onnx/：
   - 先把 LoRA 增量合并进 qkv 权重（网络结构与原始 ViT 相同，推理不增加计算），再导出；
   - 多张真实图片逐张以 batch=1 对比 PT 与 ONNX 的输出及完整后处理结果，写入 export_check.json；
+    检查图片按标注型号轮流选取；后处理先不传型号（检索特征库）比较一遍，图片有标注型号时，
+    再按部署的用法传入该型号比较一遍；
   - 特征库、阈值、Device Profile、预处理参数一起放进部署包，版本号与权重绑定。
 
 部署包内容：
   oven.onnx          输入 image [1,3,H,W] float32（RGB，/255 后按 mean/std 归一化；batch=1，H、W 固定）
                      输出 is_oven_prob / food_prob [1]，container_prob [1,C]，accessory_prob [1,A]，
-                     rack_raw [1,max_rack+1]（未掩码层位 logits，按检索到的型号掩码在后处理里做），proj [1,256]，cls [1,1024]
+                     rack_raw [1,max_rack+1]（未掩码层位 logits，按传入或检索到的型号在后处理里掩码），proj [1,256]，cls [1,1024]
   gallery_*.npy + gallery.json    特征库（L2 归一化特征、对应型号、cavity_group）
   calibration.json / device_profile.json / meta.json / export_check.json
 
 用法：
   python script/6-export_onnx.py --run output/oven/<run>
+  python script/6-export_onnx.py --run output/oven/<run> --check_input <导出的数据目录> --check_images 8
 """
 from __future__ import annotations
 
@@ -28,7 +31,9 @@ import json
 import logging
 import shutil
 import tempfile
+from collections import defaultdict
 from pathlib import Path
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -38,7 +43,7 @@ from dino_finetune.config import resolve_path
 from dino_finetune.data import OvenTransforms, read_image_rgb
 from dino_finetune.engine import load_run
 from dino_finetune.inference import OvenPostprocessor, list_images, save_gallery_bundle
-from dino_finetune.labels import load_split
+from dino_finetune.labels import OvenLabel, load_split, parse_annotation
 from dino_finetune.logging import setup_logging
 from dino_finetune.model.oven import OUTPUT_KEYS, inference_outputs
 
@@ -65,17 +70,71 @@ class ExportWrapper(nn.Module):
         return tuple(out[key] for key in OUTPUT_KEYS)
 
 
-def sample_images(run, check_input: str | None, count: int) -> list[Path]:
+Sample = tuple[Path, str | None]  # (图片, 部署时会传入的型号；没有可用的标注型号时为 None)
+
+
+def labeled_device_model(label: OvenLabel | None, profile) -> str | None:
+    """标注为一体机内部、且型号在 Device Profile 里时，返回该型号。"""
+    if label is None or not label.device_known or label.device_model not in profile:
+        return None
+    return label.device_model
+
+
+def spread_over_models(candidates: Sequence[Sample], count: int) -> list[Sample]:
+    """按标注型号分组（没有标注型号的图片算一组），轮流从各组取图，让每个型号的附件屏蔽和层位掩码都检查到。"""
+    groups: dict[str | None, list[Sample]] = defaultdict(list)
+    for sample in candidates:
+        groups[sample[1]].append(sample)
+    rounds = max((len(group) for group in groups.values()), default=0)
+    return [group[i] for i in range(rounds) for group in groups.values() if i < len(group)][:count]
+
+
+def sample_images(run, check_input: str | None, count: int) -> list[Sample]:
+    """导出检查用的图片和各自的标注型号：--check_input 的图片读同名 JSON，默认取验证集 / 测试集 / 训练集。"""
+    candidates: list[Sample] = []
     if check_input:
-        return list_images(check_input)[:count]
+        for path in list_images(check_input):
+            json_path = path.with_suffix(".json")
+            label = parse_annotation(json_path, run.schema)[0] if json_path.is_file() else None
+            candidates.append((path, labeled_device_model(label, run.profile)))
+        return spread_over_models(candidates, count)
     data_cfg = run.cfg["data"]
     roots = [resolve_path(root) for root in data_cfg["root"]]
-    paths: list[Path] = []
     for split in (data_cfg["val_split"], data_cfg["test_split"], data_cfg["train_split"]):
-        if split and len(paths) < count:
+        if split and len(candidates) < count:
             labels, _ = load_split(roots, split, run.schema, run.profile, on_error="skip")
-            paths += [Path(lb.image_path) for lb in labels[: count - len(paths)]]
-    return paths
+            candidates += [(Path(lb.image_path), labeled_device_model(lb, run.profile)) for lb in labels]
+    return spread_over_models(candidates, count)
+
+
+def postprocess_mismatches(
+    post: Callable[..., list[dict]],
+    samples: Sequence[Sample],
+    ref: dict[str, np.ndarray],
+    got: dict[str, np.ndarray],
+) -> list[str]:
+    """PT 与 ONNX 输出经过完整后处理后判定结果（不含 *_score）不一致的图片。
+
+    先不传型号（检索特征库）比较全部图片；再把有标注型号的图片按型号分组，
+    像部署时那样传入型号比较，覆盖按型号屏蔽附件、掩码层位的路径。
+    """
+    def decisions(result: dict) -> dict:
+        return {k: v for k, v in result.items() if not k.endswith("_score")}
+
+    mismatched = [
+        f"{path}（不传型号）" for (path, _), a, b in zip(samples, post(ref), post(got)) if decisions(a) != decisions(b)
+    ]
+    rows_by_model: dict[str, list[int]] = defaultdict(list)
+    for i, (_, device_model) in enumerate(samples):
+        if device_model is not None:
+            rows_by_model[device_model].append(i)
+    for device_model, rows in rows_by_model.items():
+        ref_rows = {key: value[rows] for key, value in ref.items()}
+        got_rows = {key: value[rows] for key, value in got.items()}
+        for i, a, b in zip(rows, post(ref_rows, device_model=device_model), post(got_rows, device_model=device_model)):
+            if decisions(a) != decisions(b):
+                mismatched.append(f"{samples[i][0]}（传入型号 {device_model}）")
+    return mismatched
 
 
 def compare(ref: dict[str, np.ndarray], got: dict[str, np.ndarray]) -> dict[str, dict[str, float | bool]]:
@@ -153,8 +212,11 @@ def main() -> None:
     parser.add_argument("--ckpt", default="ckpt_best.pt")
     parser.add_argument("--out", default=None, help="部署包目录，默认 <run>/onnx")
     parser.add_argument("--opset", type=int, default=18)
-    parser.add_argument("--check_input", default=None, help="对齐检查用的图片或目录，默认取验证集 / 测试集图片")
-    parser.add_argument("--check_images", type=int, default=20, help="对齐检查的图片数，每张均以 batch=1 推理")
+    parser.add_argument(
+        "--check_input", default=None,
+        help="对齐检查用的图片或目录，默认取验证集 / 测试集图片；图片旁有同名 JSON 标注时，按标注型号传入后再比较一遍",
+    )
+    parser.add_argument("--check_images", type=int, default=20, help="对齐检查的图片数，按标注型号轮流选取，每张均以 batch=1 推理")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     args = parser.parse_args()
     if args.check_images < 1:
@@ -174,9 +236,16 @@ def main() -> None:
     # 1) 合并 LoRA，确认输出不变
     # =========================
     transform = OvenTransforms(inp["img_dim"], inp["mean"], inp["std"], inp["img_interp"], is_train=False)
-    paths = sample_images(run, args.check_input, args.check_images)
-    if not paths:
+    samples = sample_images(run, args.check_input, args.check_images)
+    if not samples:
         raise RuntimeError("没有可用于导出检查的图片，请用 --check_input 指定图片或目录")
+    paths = [path for path, _ in samples]
+    num_with_model = sum(device_model is not None for _, device_model in samples)
+    if not num_with_model:
+        logger.warning(
+            "检查图片都没有可用的标注型号，后处理只比较了不传型号（检索特征库）的结果；"
+            "部署时会传入型号，建议用 --check_input 指向带同名 JSON 标注的数据目录"
+        )
     x = torch.stack([transform(read_image_rgb(str(p))) for p in paths]).to(device)
     ref = single_image_outputs(model, x)
     merged_blocks = model.merge_lora()
@@ -219,14 +288,14 @@ def main() -> None:
             accessory_classes=run.schema.accessory_classes,
             galleries=run.galleries,
         )
-        decisions = lambda r: {k: v for k, v in r.items() if not k.endswith("_score")}  # noqa: E731  只比较判定结果
-        mismatched = [str(p) for p, a, b in zip(paths, post(ref), post(got)) if decisions(a) != decisions(b)]
+        mismatched = postprocess_mismatches(post, samples, ref, got)
         passed = all(v["ok"] for v in merge_check.values()) and all(v["ok"] for v in onnx_check.values()) and not mismatched
         check = {
             "passed": passed,
-            "images": [str(p) for p in paths],
+            "images": [{"image": str(path), "device_model": device_model} for path, device_model in samples],
             "batch": 1,
-            "num_images": len(paths),
+            "num_images": len(samples),
+            "num_with_device_model": num_with_model,
             "providers": used_providers,
             "tolerance": TOLERANCE,
             "lora_merge": merge_check,
@@ -235,7 +304,10 @@ def main() -> None:
         }
         check_json = json.dumps(check, ensure_ascii=False, indent=2)
         log = logger.info if passed else logger.warning
-        log("PT 与 ONNX 对齐%s：%s；后处理结果不一致 %d/%d 张", "通过" if passed else "未通过", onnx_check, len(mismatched), len(paths))
+        log(
+            "PT 与 ONNX 对齐%s：%s；后处理结果不一致 %d 处（%d 张不传型号 + %d 张传入标注型号）",
+            "通过" if passed else "未通过", onnx_check, len(mismatched), len(samples), num_with_model,
+        )
         if not passed:
             failure_path = out_dir / "export_check.failed.json"
             failure_path.write_text(check_json, encoding="utf-8")

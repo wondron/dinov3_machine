@@ -3,9 +3,11 @@
 ONNX 推理：使用 6-export_onnx.py 生成的固定 batch=1 部署包，目录内图片逐张推理。
 预处理和后处理（设计文档第 3 节）与 PT 推理完全一致。
 
+部署时都会传入设备型号；不传 --device_model 时才检索特征库，只用于调试。
+
 用法：
-  python script/7-infer_onnx.py --onnx_dir output/oven/<run>/onnx --input data/model/0904/test
-  python script/7-infer_onnx.py --onnx_dir <部署包> --input a.jpg --device_model C87-i7Pro
+  python script/7-infer_onnx.py --onnx_dir output/oven/<run>/onnx --input a.jpg --device_model C87-i7Pro
+  python script/7-infer_onnx.py --onnx_dir output/oven/<run>/onnx --input <同一型号的图片目录> --device_model C87-i7Pro
 """
 from __future__ import annotations
 
@@ -36,21 +38,18 @@ logger = logging.getLogger("infer_onnx")
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="一体机多任务模型 ONNX 推理")
-    parser.add_argument("--onnx_dir", default='/data/wangzhuo/01-code/02-project/dinov3_machine/output/oven/260929/onnx', help="6-export_onnx.py 生成的部署包目录")
-    parser.add_argument("--input", default='/data/wangzhuo/66-newdata/00-dataset/03-多属性/02-traindata/01-dinov3/20260929/test/3afcac815e2fc464fe1640f20211d91f.jpg', help="单张图片或图片目录（递归查找）")
+    parser.add_argument("--onnx_dir", required=True, help="6-export_onnx.py 生成的部署包目录")
+    parser.add_argument("--input", required=True, help="单张图片或图片目录（递归查找）")
     parser.add_argument("--out", default=None, help="结果 JSON，默认 <onnx_dir>/predictions/<输入名>.json")
-    parser.add_argument("--device_model", default=None, help="已知设备型号时直接使用，跳过特征库检索")
-    parser.add_argument("--pending_dir", default=None, help="把判为未知型号的图片复制到这个目录（待补库池）")
+    parser.add_argument("--device_model", default=None, help="实际拍摄设备的型号，对所有输入图片生效；不传时检索特征库，只用于调试")
+    parser.add_argument("--pending_dir", default=None, help="不传型号时，把判为未知型号的图片复制到这个目录（待补库池）")
     parser.add_argument("--scores", action="store_true", help="结果里附上各头原始概率")
     parser.add_argument("--batch_size", type=int, default=1, choices=(1,), help="固定为 1，目录内图片逐张推理")
     parser.add_argument("--provider", default="auto", choices=("auto", "cpu", "cuda"))
     args = parser.parse_args()
-    
-    
-    
-    
-    
     setup_logging(name="infer_onnx", use_shanghai_time=True)
+    if args.device_model is None:
+        logger.warning("没有传 --device_model，按图片检索型号（只用于调试）；部署时会传入型号")
 
     bundle = Path(args.onnx_dir)
     meta = json.loads((bundle / "meta.json").read_text(encoding="utf-8"))

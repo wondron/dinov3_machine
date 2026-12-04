@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from dino_finetune.device import DeviceGallery, DeviceSpec
+from dino_finetune.labels import LabelSchema
 from dino_finetune.metrics import default_calibration
 from dino_finetune.model.oven import OUTPUT_KEYS, OvenMultiTaskModel, inference_outputs
 
@@ -94,7 +95,7 @@ class SingleImageExportTests(unittest.TestCase):
 
     def make_run(self):
         inp = {"img_dim": [16, 16], "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225], "img_interp": "linear"}
-        schema = SimpleNamespace(container_classes=["bowl", "foil"], accessory_classes=["tray", "rack"])
+        schema = LabelSchema(["bowl", "foil"], ["tray", "rack"], ["无"])
         profile = {"A": DeviceSpec("A", 3, True, "A", ("tray", "rack"))}
         cal = default_calibration(
             {"default_threshold": 0.5, "gallery_feature": "proj", "knn_k": 1, "tau": 0.5},
@@ -135,7 +136,7 @@ class SingleImageExportTests(unittest.TestCase):
         bundle = self.directory / "onnx"
         check = json.loads((bundle / "export_check.json").read_text(encoding="utf-8"))
         self.assertTrue(check["passed"])
-        self.assertEqual((check["batch"], check["num_images"]), (1, 3))
+        self.assertEqual((check["batch"], check["num_images"], check["num_with_device_model"]), (1, 3, 0))
         meta = json.loads((bundle / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["input"]["batch_size"], 1)
         result_path = self.directory / "predictions.json"
@@ -145,6 +146,27 @@ class SingleImageExportTests(unittest.TestCase):
         predictions = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual(len(predictions), 3)
         self.assertEqual([Path(p["image"]).name for p in predictions], ["0.png", "1.png", "2.png"])
+
+    def test_export_check_passes_each_image_its_labeled_device_model(self):
+        run, images = self.make_run()
+        run.calibration["is_oven_threshold"] = 0.0  # 都按一体机内部处理，传入型号时走附件屏蔽和层位掩码
+        label = {"is_oven": True, "food_exist": False, "container_type": ["无"], "accessory_type": ["tray"], "rack_level": 1}
+        (images / "0.json").write_text(json.dumps({**label, "device_model": "A"}), encoding="utf-8")
+        (images / "1.json").write_text(json.dumps({**label, "device_model": "B"}), encoding="utf-8")  # 不在 Device Profile 里
+
+        samples = export_script.sample_images(run, str(images), 3)
+        self.assertEqual(samples, [(images / "0.png", "A"), (images / "1.png", None), (images / "2.png", None)])
+
+        argv = ["export", "--run", str(self.directory), "--check_input", str(images), "--device", "cpu"]
+        with patch.object(export_script, "load_run", return_value=run), patch("sys.argv", argv):
+            export_script.main()
+        check = json.loads((self.directory / "onnx" / "export_check.json").read_text(encoding="utf-8"))
+        self.assertTrue(check["passed"])
+        self.assertEqual(check["num_with_device_model"], 1)
+        self.assertEqual(
+            check["images"],
+            [{"image": str(images / name), "device_model": model} for name, model in (("0.png", "A"), ("1.png", None), ("2.png", None))],
+        )
 
     def test_onnx_inference_reads_outputs_by_name(self):
         run, images = self.make_run()
@@ -185,6 +207,32 @@ class SingleImageExportTests(unittest.TestCase):
             self.assertEqual((bundle / name).read_bytes(), contents)
         self.assertFalse(json.loads((bundle / "export_check.failed.json").read_text(encoding="utf-8"))["passed"])
         self.assertFalse(list(bundle.glob(".export-*")))
+
+
+class PostprocessCheckTests(unittest.TestCase):
+    def test_check_images_rotate_through_device_models(self):
+        candidates = [(Path(f"none{i}.png"), None) for i in range(5)]
+        candidates += [(Path("a0.png"), "A"), (Path("a1.png"), "A"), (Path("b0.png"), "B")]
+        picked = export_script.spread_over_models(candidates, 5)
+        self.assertEqual([path.stem for path, _ in picked], ["none0", "a0", "b0", "none1", "a1"])
+        self.assertCountEqual(export_script.spread_over_models(candidates, 100), candidates)  # 不够时全取，每张一次
+
+    def test_decision_differences_with_the_passed_device_model_are_reported(self):
+        calls = []
+
+        def post(outputs, device_model=None):
+            calls.append((device_model, len(outputs["rack_raw"])))
+            # 层位只在传入型号时判定：模拟只在部署路径上才出现的判定差异；分数不同不算不一致
+            return [
+                {"rack_level": int(row[0] > 0.5) if device_model else None, "rack_level_score": float(row[0])}
+                for row in outputs["rack_raw"]
+            ]
+
+        samples = [(Path("a.png"), "A"), (Path("b.png"), None), (Path("c.png"), "A")]
+        ref = {"rack_raw": np.array([[0.4], [0.4], [0.9]])}
+        got = {"rack_raw": np.array([[0.6], [0.45], [0.9]])}
+        self.assertEqual(export_script.postprocess_mismatches(post, samples, ref, got), ["a.png（传入型号 A）"])
+        self.assertEqual(calls, [(None, 3), (None, 3), ("A", 2), ("A", 2)])
 
 
 if __name__ == "__main__":

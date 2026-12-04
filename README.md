@@ -1,6 +1,6 @@
 # dinov3_machine
 
-基于 DINOv3 的一体机多任务视觉识别模型。输入一张图片，输出：是否一体机内部、设备型号（检索式，库外型号输出"未知型号"）、是否有食物、容器（多标签 10 类）、附件（多标签 13 类）和层位（附件所在的层，只识别最上层：0 = 平放在底板上，1～N = 导轨层；没有附件、或只有转轴烤叉/旋转烤串时为 null）。
+基于 DINOv3 的一体机多任务视觉识别模型。输入一张图片，输出：是否一体机内部、设备型号（部署时由业务传入；不传时按特征库检索，库外型号输出"未知型号"）、是否有食物、容器（多标签 10 类）、附件（多标签 13 类）和层位（附件所在的层，只识别最上层：0 = 平放在底板上，1～N = 导轨层；没有附件、或只有转轴烤叉/旋转烤串时为 null）。
 
 整体方案见 [docs/oven-multitask-design.md](docs/oven-multitask-design.md)，使用方法见 [script/0-使用方法.md](script/0-使用方法.md)。
 
@@ -76,13 +76,13 @@ test -f data/model/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth && echo 权重�
 ```bash
 # 先修改 5-infer-dir.py 顶部 RUN_DIR、INPUT_PATH、DEVICE，再运行（无命令行参数）
 python script/5-infer-dir.py
-python script/6-export_onnx.py --run output/oven/<run> --check_input <图片或目录>
-python script/7-infer_onnx.py --onnx_dir output/oven/<run>/onnx --input <图片或目录>
+python script/6-export_onnx.py --run output/oven/<run> --check_input <导出的数据目录>
+python script/7-infer_onnx.py --onnx_dir output/oven/<run>/onnx --input <图片或目录> --device_model <型号>
 ```
 
-`5-infer-dir.py` 是带标注对照的目录评估工具，默认把可视化写到 `<run>/vis/<输入目录名>/`；无同名 JSON 的图片不保存对照图。ONNX 推理支持图片或目录输入，结果保存为 JSON。
+`5-infer-dir.py` 是带标注对照的目录评估工具，按训练时的规则读同名 JSON，并像部署一样给有标注型号的图片传入标注型号；默认把可视化写到 `<run>/vis/<输入目录名>/`，无同名 JSON 的图片不保存对照图。ONNX 推理支持图片或目录输入，`--device_model` 传入实际型号（不传时检索特征库，只用于调试），结果保存为 JSON。
 
-ONNX 输入固定为 `[1, 3, H, W]`，导出时使用传统 PyTorch ONNX 导出器，无需 `onnxscript`。`--check_images` 控制检查图片数量，每张均以 batch=1 验证；合并或输出对齐检查失败时会报错停止。训练和验证的 batch size 仍由训练配置决定。
+ONNX 输入固定为 `[1, 3, H, W]`，导出时使用传统 PyTorch ONNX 导出器，无需 `onnxscript`。`--check_images` 控制检查图片数量，每张均以 batch=1 验证；后处理结果先不传型号比较一遍，有标注型号的图片再传入型号比较一遍。合并或输出对齐检查失败时会报错停止。训练和验证的 batch size 仍由训练配置决定。
 
 ## 目录结构
 ```text

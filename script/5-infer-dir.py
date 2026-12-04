@@ -1,9 +1,14 @@
 # script/5-infer-dir.py
+"""
+PT 模型逐张推理一个目录，对有同名 JSON 标注的图片统计各项准确率，并按对错保存可视化。
 
+标注按训练时的规则解析（dino_finetune.labels.parse_annotation），标注台导出格式和原始格式都能读。
+部署时都会传入设备型号，这里默认也一样：有标注型号的图片传入标注型号；DEVICE_MODEL 可以给所有图片指定同一个型号。
+"""
 from __future__ import annotations
 
 import sys
-import json, shutil
+import shutil
 from pathlib import Path
 import torch
 from tqdm import tqdm
@@ -13,12 +18,10 @@ from PIL import Image, ImageDraw, ImageFont
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from dino_finetune.data import read_image_rgb
 from dino_finetune.engine import load_run
-from dino_finetune.inference import (
-    OvenPredictor,
-    list_images,
-    predict_files,
-)
+from dino_finetune.inference import OvenPredictor, list_images
+from dino_finetune.labels import RACK_EXEMPT_ACCESSORIES, OvenLabel, parse_annotation
 
 
 # =========================
@@ -31,11 +34,12 @@ INPUT_PATH = "/data/wangzhuo/01-code/02-project/dinov3_machine/data/0904/test/"
 VIS_DIR = None
 CKPT_NAME = "ckpt_best.pt"
 DEVICE = "cuda"
-DEVICE_MODEL = None
+DEVICE_MODEL = None  # 给所有图片传同一个型号；None 时按下一项
+LABELED_DEVICE_MODEL = True  # DEVICE_MODEL 为 None 时：True 传入同名 JSON 的标注型号，没有可用型号的图片检索特征库；False 全部检索（只用于调试）
 WITH_SCORES = False
 
 DISPLAY_NAME = {
-    "is_oven": "存在食材",
+    "is_oven": "一体机内部",
     "device_model": "设备型号",
     "container_type": "容器",
     "accessory_type": "附件",
@@ -79,27 +83,31 @@ def format_value(value,) -> str:
 # =========================
 # json标注
 # =========================
-def load_annotation(img_path):
-    """
-    根据图片找同名json
-    xxx.jpg
-    xxx.json
-    """
-    json_path = (img_path.with_suffix(".json"))
-    if not json_path.exists():
+def load_label(img_path: Path, schema) -> OvenLabel | None:
+    """读同名 JSON（xxx.jpg → xxx.json），和训练用同一套解析；没有 JSON 或有硬错误时返回 None。"""
+    json_path = img_path.with_suffix(".json")
+    if not json_path.is_file():
         return None
-    try:
-        with open(json_path, "r", encoding="utf-8" ) as f:
-            data = json.load(f)
-        return data.get("annotations", {})
-    except Exception:
-        return None
+    label, issues = parse_annotation(json_path, schema)
+    if label is None:
+        errors = "; ".join(issue.message for issue in issues if issue.level == "error")
+        tqdm.write(f"标注有错误，跳过对照: {json_path} | {errors}")
+    return label
+
+
+def device_model_for(label: OvenLabel | None, profile) -> str | None:
+    """推理时传入的型号；None 表示检索特征库。"""
+    if DEVICE_MODEL is not None:
+        return DEVICE_MODEL
+    if LABELED_DEVICE_MODEL and label is not None and label.device_known and label.device_model in profile:
+        return label.device_model
+    return None
 
 # =========================
 # 可视化
 # =========================
 def get_font(size=32):
-    fonts = ["/data/wangzhuo/01-code/02-project/dinov3_machine/configs/fonts/SourceHanSansCN-VF.ttf"]
+    fonts = [PROJECT_ROOT / "configs" / "fonts" / "SourceHanSansCN-VF.ttf"]
     for f in fonts:
         if Path(f).exists():
             return ImageFont.truetype(f, size)
@@ -155,37 +163,39 @@ def draw_result(
 # =========================
 # 评估
 # =========================
-def normalize_value(v):
-    if v is None:
-        return None
-    if isinstance(v,list):
-        return sorted([str(x) for x in v])
-    return str(v)
+OCCLUDED_FLAG = {"container_type": "container_occluded", "accessory_type": "accessory_occluded"}
 
 
-OCCLUDED = "遮挡"
+def expected_values(label: OvenLabel) -> dict:
+    """把标注换成推理输出的写法；没有可比真值的项不放进结果，不计对错。"""
+    expected = {}
+    if not label.is_oven:
+        expected["device_model"] = "无"
+    elif label.is_external:
+        expected["device_model"] = "未知型号"  # 推理对库外设备（含其他厂商）输出“未知型号”
+    elif label.device_model is not None:
+        expected["device_model"] = label.device_model  # 没有型号：待核实，没有可比的真值
+    if label.container is not None:
+        expected["container_type"] = label.container
+    if label.accessory is not None:
+        expected["accessory_type"] = label.accessory
+    # 层位只看最上层，和训练一样只在型号已知时对照。占层位的附件看得见、层位却为 null（如被盖住、
+    # 看不出在哪一层）时层位不确定，训练时也不参与层位 loss；没有附件、只有转轴烤叉 / 旋转烤串时层位应为 null
+    on_rack = [name for name in label.accessory or [] if name not in RACK_EXEMPT_ACCESSORIES]
+    if not label.is_oven:
+        expected["rack_level"] = None
+    elif label.device_known and (label.rack_level is not None or (label.accessory is not None and not on_rack)):
+        expected["rack_level"] = label.rack_level
+    return expected
 
 
-def top_rack_level(value):
-    """层位只看最上层：多个层位取最大的层号（从下往上数，0 = 底板层）；没有层位时返回 None。"""
-    levels = []
-    for v in (value if isinstance(value, list) else [value]):
-        text = "" if v is None else str(v).strip()
-        if text == "底板层":
-            levels.append(0)
-        elif text.isdigit():
-            levels.append(int(text))
-    return str(max(levels)) if levels else None
-
-
-def evaluate_results(run, results):
+def evaluate_results(run, results, labels):
     metrics = {
         "device_model": [0, 0],
         "container_type": [0, 0],
         "accessory_type": [0, 0],
         "rack_level": [0, 0],
     }
-    classes = {"container_type": set(run.schema.container_classes), "accessory_type": set(run.schema.accessory_classes)}
 
     if VIS_DIR:
         vis_dir = project_path(VIS_DIR)
@@ -201,48 +211,33 @@ def evaluate_results(run, results):
     tqdm.write(f"开始评估，共 {len(results)} 张图片")
     for item in tqdm(results, desc="Evaluating", ncols=100):
         img = Path(item["image"])
-        gt = load_annotation(img)
-        if gt is None:
+        label = labels.get(item["image"])
+        if label is None:
             tqdm.write(f"跳过无标注文件: {img}")
             continue
 
         err_num = 0
         error_keys = set()
         error_logs = []
+        expected = expected_values(label)
         for key in metrics:
-            pred = raw_pred = normalize_value(item.get(key))
-            label = normalize_value(gt.get(key))
-            if key == "rack_level":
-                label = top_rack_level(gt.get(key))
-            if key == "device_model":
-                if label is None:
-                    continue  # 标注“未指定”（型号待核实），没有可比的真值
-                if label in ("未知", "未知型号"):
-                    label = "未知型号"  # 推理对库外设备（含其他厂商）输出“未知型号”
-            if key == "container_type" and label == ["无"]:
-                label = []
-                
-            if key == "accessory_type" and label == ["无"]:
-                label = []
-            
-            if key == 'container_type' and label == ["纸质容器"]:
-                label = ["油纸"]
-            
-            if key == 'container_type' and pred == ["纸质容器"]:
-                pred = ["油纸"]
-            
+            if key not in expected:
+                continue
+            gt, pred = expected[key], item.get(key)
             metrics[key][1] += 1
-            if key in classes and isinstance(label, list) and OCCLUDED in label:
+            if key in OCCLUDED_FLAG and getattr(label, OCCLUDED_FLAG[key]):
                 # 标了“遮挡”：列出的类别必须预测出来；未列出的类别不确定，不计对错
-                correct = {x for x in label if x in classes[key]} <= set(raw_pred or [])
+                correct = set(gt) <= set(pred or [])
+            elif isinstance(gt, list):
+                correct = sorted(gt) == sorted(pred or [])
             else:
-                correct = pred == label
+                correct = pred == gt
             if correct:
                 metrics[key][0] += 1
             else:
                 err_num += 1
                 error_keys.add(key)
-                error_logs.append(f"{key}: pred={pred}, gt={label}")
+                error_logs.append(f"{key}: pred={pred}, gt={gt}")
 
         if err_num > 0:
             draw_result(img, item, false_dir / img.name, error_keys)
@@ -269,16 +264,21 @@ def main():
 
     predictor = OvenPredictor(run, device)
     tqdm.write("模型加载完成")
-    results=[]
-    pred_iter=predict_files(paths, lambda images:predictor.predict(images, device_model=DEVICE_MODEL, with_scores=WITH_SCORES), batch_size=1)
+    labels = {str(path): load_label(path, run.schema) for path in paths}
+    models = {key: device_model_for(label, run.profile) for key, label in labels.items()}
+    num_passed = sum(model is not None for model in models.values())
+    tqdm.write(f"型号：{num_passed} 张传入型号，{len(paths) - num_passed} 张检索特征库（部署时都会传入型号）")
 
-    for item in tqdm(pred_iter, total=len(paths), desc="推理"):
-        results.append(item)
-        
+    results = []
+    for path in tqdm(paths, desc="推理"):  # batch=1，逐张推理
+        image = read_image_rgb(str(path))
+        result = predictor.predict([image], device_model=models[str(path)], with_scores=WITH_SCORES)[0]
+        results.append({"image": str(path), **result})
+
     # =====================
     # 评估 + 可视化
     # =====================
-    score=evaluate_results(run, results)
+    score=evaluate_results(run, results, labels)
     tqdm.write("========== Accuracy ==========")
 
     for k,v in score.items():
