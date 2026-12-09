@@ -1,6 +1,7 @@
 # script/5-infer-dir.py
 """
 PT 模型逐张推理一个目录，对有同名 JSON 标注的图片统计各项准确率，并按对错保存可视化。
+容器另外统计每个类别的召回率和准确率；统计时珐琅锅算作金属容器（标注和预测都换）。
 
 标注按训练时的规则解析（dino_finetune.labels.parse_annotation），标注台导出格式和原始格式都能读。
 部署时都会传入设备型号，这里默认也一样：有标注型号的图片传入标注型号；DEVICE_MODEL 可以给所有图片指定同一个型号。
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import shutil
+import unicodedata
 from pathlib import Path
 import torch
 from tqdm import tqdm
@@ -163,6 +165,22 @@ def draw_result(
 # 评估
 # =========================
 OCCLUDED_FLAG = {"container_type": "container_occluded", "accessory_type": "accessory_occluded"}
+CONTAINER_ALIAS = {"珐琅锅": "金属容器"}  # 统计时珐琅锅算作金属容器：标注和预测都换
+
+
+def merge_containers(names) -> list[str]:
+    """容器名按 CONTAINER_ALIAS 换名后去重，保持原顺序。"""
+    return list(dict.fromkeys(CONTAINER_ALIAS.get(name, name) for name in names or []))
+
+
+def count_container_classes(counts: dict, gt: list[str], pred: list[str], occluded: bool) -> None:
+    """逐类累计标注有、预测有、两者都有的图片数；标了“遮挡”时未列出的类别不确定，和训练一样不计。"""
+    for name, count in counts.items():
+        if occluded and name not in gt:
+            continue
+        count["gt"] += name in gt
+        count["pred"] += name in pred
+        count["tp"] += name in gt and name in pred
 
 
 def expected_values(label: OvenLabel) -> dict:
@@ -175,10 +193,7 @@ def expected_values(label: OvenLabel) -> dict:
     elif label.device_model is not None:
         expected["device_model"] = label.device_model  # 没有型号：待核实，没有可比的真值
     if label.container is not None:
-        if expected["container_type"] == "珐琅锅":
-            expected["container_type"] = "金属容器"
-        else:
-            expected["container_type"] = label.container
+        expected["container_type"] = merge_containers(label.container)
     if label.accessory is not None:
         expected["accessory_type"] = label.accessory
     if label.food_exist is not None:
@@ -199,6 +214,10 @@ def evaluate_results(run, results, labels):
         "container_type": [0, 0],
         "accessory_type": [0, 0],
         "rack_level": [0, 0],
+    }
+    # 容器逐类计数，和上面容器整图对错用同一批图片
+    container_counts = {
+        name: {"gt": 0, "pred": 0, "tp": 0} for name in merge_containers(run.schema.container_classes)
     }
     if VIS_DIR:
         vis_dir = project_path(VIS_DIR)
@@ -225,6 +244,9 @@ def evaluate_results(run, results, labels):
             if key not in expected:
                 continue
             gt, pred = expected[key], item.get(key)
+            if key == "container_type":
+                pred = merge_containers(pred)
+                count_container_classes(container_counts, gt, pred, label.container_occluded)
             metrics[key][1] += 1
             if key in OCCLUDED_FLAG and getattr(label, OCCLUDED_FLAG[key]):
                 correct = set(gt) <= set(pred or [])
@@ -247,7 +269,30 @@ def evaluate_results(run, results, labels):
 
     result_metrics = {k: (v[0], v[1], round(v[0] / v[1], 4) if v[1] else 0) for k, v in metrics.items()}
     tqdm.write(f"评估完成: {result_metrics}")
-    return result_metrics
+    return result_metrics, container_counts
+
+
+def display_width(text: str) -> int:
+    """终端显示宽度：中文占两格。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def format_ratio(num: int, den: int) -> str:
+    value = f"{num / den:.4f}" if den else "-"
+    frac = f"({num}/{den})"
+    return f"{value:<6} {frac:<11}"
+
+
+def print_container_report(counts: dict) -> None:
+    """逐类打印召回率、准确率，括号里是图片数；分母为 0 时显示 -。"""
+    tqdm.write("========== 容器逐类 ==========")
+    tqdm.write("召回率 = 预测对的 / 标注有该类的图片，准确率 = 预测对的 / 预测有该类的图片")
+    width = max((display_width(name) for name in counts), default=0)
+    for name, c in counts.items():
+        pad = " " * (width - display_width(name))
+        tqdm.write(
+            f"{name}{pad}  召回率 {format_ratio(c['tp'], c['gt'])}  准确率 {format_ratio(c['tp'], c['pred'])}".rstrip()
+        )
 
 # =========================
 # main
@@ -278,12 +323,13 @@ def main():
     # =====================
     # 评估 + 可视化
     # =====================
-    score=evaluate_results(run, results, labels)
+    score, container_counts = evaluate_results(run, results, labels)
     tqdm.write("========== Accuracy ==========")
 
     for k,v in score.items():
         tqdm.write(f"{k}: {v[0]}/{v[1]} acc={v[2]}")
 
+    print_container_report(container_counts)
     tqdm.write("==============================")
 
 if __name__=="__main__":
