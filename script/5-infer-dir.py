@@ -27,8 +27,8 @@ from dino_finetune.labels import RACK_EXEMPT_ACCESSORIES, OvenLabel, parse_annot
 # =========================
 # 配置
 # =========================
-RUN_DIR = "output/oven/260929"
-INPUT_PATH = "/data/wangzhuo/01-code/02-project/dinov3_machine/data/0904/test/"
+RUN_DIR = "output/oven/261204_165155"
+INPUT_PATH = "/data/wangzhuo/66-newdata/00-dataset/03-多属性/save_image_filtered"
 
 # 可视化保存目录
 VIS_DIR = None
@@ -39,14 +39,13 @@ LABELED_DEVICE_MODEL = True  # DEVICE_MODEL 为 None 时：True 传入同名 JSO
 WITH_SCORES = False
 
 DISPLAY_NAME = {
-    "is_oven": "一体机内部",
-    "device_model": "设备型号",
+    "food_exist": "有无食物",
     "container_type": "容器",
     "accessory_type": "附件",
     "rack_level": "层位",
 }
 
-ignore_keys = ["rack_level_score", "device_score", "food_exist", "low_confidence"]
+ignore_keys = ["rack_level_score", "device_score", "low_confidence", "is_oven", "device_model"]
 
 def format_key(k):
     return DISPLAY_NAME.get(k, k)
@@ -176,9 +175,14 @@ def expected_values(label: OvenLabel) -> dict:
     elif label.device_model is not None:
         expected["device_model"] = label.device_model  # 没有型号：待核实，没有可比的真值
     if label.container is not None:
-        expected["container_type"] = label.container
+        if expected["container_type"] == "珐琅锅":
+            expected["container_type"] = "金属容器"
+        else:
+            expected["container_type"] = label.container
     if label.accessory is not None:
         expected["accessory_type"] = label.accessory
+    if label.food_exist is not None:
+        expected["food_exist"] = label.food_exist
     # 层位只看最上层，和训练一样只在型号已知时对照。占层位的附件看得见、层位却为 null（如被盖住、
     # 看不出在哪一层）时层位不确定，训练时也不参与层位 loss；没有附件、只有转轴烤叉 / 旋转烤串时层位应为 null
     on_rack = [name for name in label.accessory or [] if name not in RACK_EXEMPT_ACCESSORIES]
@@ -191,17 +195,15 @@ def expected_values(label: OvenLabel) -> dict:
 
 def evaluate_results(run, results, labels):
     metrics = {
-        "device_model": [0, 0],
+        "food_exist": [0, 0],
         "container_type": [0, 0],
         "accessory_type": [0, 0],
         "rack_level": [0, 0],
     }
-
     if VIS_DIR:
         vis_dir = project_path(VIS_DIR)
     else:
         vis_dir = run.run_dir / "vis" / run.input_dir_name
-
     shutil.rmtree(vis_dir, ignore_errors=True)
     true_dir = vis_dir / "true"
     true_dir.mkdir(parents=True, exist_ok=True)
@@ -215,7 +217,6 @@ def evaluate_results(run, results, labels):
         if label is None:
             tqdm.write(f"跳过无标注文件: {img}")
             continue
-
         err_num = 0
         error_keys = set()
         error_logs = []
@@ -226,7 +227,6 @@ def evaluate_results(run, results, labels):
             gt, pred = expected[key], item.get(key)
             metrics[key][1] += 1
             if key in OCCLUDED_FLAG and getattr(label, OCCLUDED_FLAG[key]):
-                # 标了“遮挡”：列出的类别必须预测出来；未列出的类别不确定，不计对错
                 correct = set(gt) <= set(pred or [])
             elif isinstance(gt, list):
                 correct = sorted(gt) == sorted(pred or [])
